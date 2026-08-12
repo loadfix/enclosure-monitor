@@ -106,6 +106,7 @@ Package installation intentionally does not enable or start the daemon.
 | Arrow keys | Select a bay and show its details |
 | `i` | Select a bay by number |
 | `d` | Toggle the selected drive's details |
+| `a` | Toggle the alert summary, hidden by default |
 | `l` | Toggle the selected bay's locate LED after confirmation |
 | `t` | Start a short or long SMART test after confirmation |
 | `h` | Toggle enclosure, sensor, expander, and HBA health |

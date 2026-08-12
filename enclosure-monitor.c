@@ -224,6 +224,7 @@ static char runtime_warning[256];
 static char detail_events[8192];
 static bool show_drive_details;
 static bool show_detail_events;
+static bool show_alerts;
 static bool show_replacement_workflow;
 static bool filter_problems;
 static int sort_mode;
@@ -3369,15 +3370,17 @@ static void render(const char *enclosure_path, const struct slot *slots,
     printf("Disk Enclosure Monitor  %s\n", timestamp);
     printf("Enclosure: %s  Slots: %d  Refresh: %ds  "
            "[arrows] select  [i] bay  [d] details  [e] events\n"
-           "[l] locate  [t] test  [h] hardware  [w] replace  [f] filter  "
-           "[s] sort  [n] enclosure  [r] refresh  [q] quit\n",
+           "[a] alerts  [l] locate  [t] test  [h] hardware  [w] replace  "
+           "[f] filter  [s] sort  [n] enclosure  [r] refresh  [q] quit\n",
            enclosure_path, count, refresh_seconds);
-    printf("View: %s, sort=%s, selected=%s, details=%s, events=%s\n\n",
+    printf("View: %s, sort=%s, selected=%s, details=%s, events=%s, "
+           "alerts=%s\n\n",
            filter_problems ? "problems only" : "all drives",
            sort_mode == 1 ? "severity" : sort_mode == 2 ? "temperature" : "bay",
            selected_bay > 0 ? "yes" : "none",
            show_drive_details ? "shown" : "hidden",
-           show_drive_details && show_detail_events ? "shown" : "hidden");
+           show_drive_details && show_detail_events ? "shown" : "hidden",
+           show_alerts ? "shown" : "hidden");
     if (runtime_warning[0])
         printf("%sWarning: %s%s\n\n", severity_color(SEV_WARN),
                runtime_warning, color_reset());
@@ -3393,7 +3396,8 @@ static void render(const char *enclosure_path, const struct slot *slots,
         render_grid(slots, count, columns);
     else
         render_list(slots, count);
-    render_alerts(slots, count);
+    if (show_alerts)
+        render_alerts(slots, count);
     if (show_drive_details)
         render_drive_details(slots, count, selected_bay);
     render_hardware();
@@ -4137,6 +4141,11 @@ int main(int argc, char **argv)
                     else
                         snprintf(runtime_warning, sizeof(runtime_warning),
                                  "Select a bay before showing drive details");
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'a' || key == 'A') {
+                    show_alerts = !show_alerts;
                     render(enclosure_path, slots, count, refresh_seconds,
                            selected_bay);
                 }
