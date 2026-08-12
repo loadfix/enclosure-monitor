@@ -28,7 +28,9 @@ static bool test_live_fixture(void)
                              synthetic_descriptor_page,
                              sizeof(synthetic_descriptor_page),
                              synthetic_additional_status_page,
-                             sizeof(synthetic_additional_status_page));
+                             sizeof(synthetic_additional_status_page),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
     if (error != SES_PARSER_OK) {
         fprintf(stderr, "%s: %s\n", __func__,
                 ses_parser_error_string(error));
@@ -55,6 +57,8 @@ static bool test_live_fixture(void)
     CHECK(result.aggregates.temperature_max == 45);
     CHECK(result.aggregates.fault_count == 1);
     CHECK(result.has_additional_status_page);
+    CHECK(result.has_threshold_page);
+    CHECK(result.threshold_generation_code == 1U);
     CHECK(result.additional_status_generation_code == 1U);
     CHECK(result.expander_element_count == 2U);
     CHECK(strcmp(result.expander_elements[0].name, "SAS A") == 0);
@@ -87,6 +91,16 @@ static bool test_live_fixture(void)
     CHECK(result.temperature_elements[0].ut_failure);
     CHECK(!result.temperature_elements[0].ot_warning);
     CHECK(!result.temperature_elements[0].ot_failure);
+    CHECK(result.temperature_elements[0].thresholds_valid);
+    CHECK(result.temperature_elements[0].high_critical_celsius == 42);
+    CHECK(result.temperature_elements[0].high_warning_celsius == 40);
+    CHECK(result.temperature_elements[0].low_warning_celsius == 5);
+    CHECK(result.temperature_elements[0].low_critical_celsius == 3);
+    CHECK(result.temperature_elements[1].thresholds_valid);
+    CHECK(result.temperature_elements[1].high_critical_valid);
+    CHECK(result.temperature_elements[1].high_warning_valid);
+    CHECK(result.temperature_elements[1].low_warning_valid);
+    CHECK(!result.temperature_elements[1].low_critical_valid);
 
     for (index = 0U; index < 7U; index++) {
         CHECK(result.temperature_elements[index].installed);
@@ -118,7 +132,7 @@ static bool test_without_descriptor_page(void)
                              sizeof(synthetic_configuration_page),
                              synthetic_status_page,
                              sizeof(synthetic_status_page), NULL, 0U,
-                             NULL, 0U);
+                             NULL, 0U, NULL, 0U);
     if (error != SES_PARSER_OK) {
         fprintf(stderr, "%s: %s\n", __func__,
                 ses_parser_error_string(error));
@@ -149,7 +163,21 @@ static bool test_truncated_pages(void)
                              synthetic_descriptor_page,
                              sizeof(synthetic_descriptor_page),
                              synthetic_additional_status_page,
-                             sizeof(synthetic_additional_status_page));
+                             sizeof(synthetic_additional_status_page),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
+    CHECK(error == SES_PARSER_ERR_TRUNCATED);
+
+    error = ses_parser_parse(&result, synthetic_configuration_page,
+                             sizeof(synthetic_configuration_page),
+                             synthetic_status_page,
+                             sizeof(synthetic_status_page),
+                             synthetic_descriptor_page,
+                             sizeof(synthetic_descriptor_page),
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page) - 1U);
     CHECK(error == SES_PARSER_ERR_TRUNCATED);
 
     error = ses_parser_parse(&result, synthetic_configuration_page,
@@ -159,7 +187,9 @@ static bool test_truncated_pages(void)
                              synthetic_descriptor_page,
                              sizeof(synthetic_descriptor_page),
                              synthetic_additional_status_page,
-                             sizeof(synthetic_additional_status_page));
+                             sizeof(synthetic_additional_status_page),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
     CHECK(error == SES_PARSER_ERR_TRUNCATED);
 
     error = ses_parser_parse(&result, synthetic_configuration_page,
@@ -169,7 +199,9 @@ static bool test_truncated_pages(void)
                              synthetic_descriptor_page,
                              sizeof(synthetic_descriptor_page) - 1U,
                              synthetic_additional_status_page,
-                             sizeof(synthetic_additional_status_page));
+                             sizeof(synthetic_additional_status_page),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
     CHECK(error == SES_PARSER_ERR_TRUNCATED);
 
     error = ses_parser_parse(&result, synthetic_configuration_page,
@@ -179,7 +211,9 @@ static bool test_truncated_pages(void)
                              synthetic_descriptor_page,
                              sizeof(synthetic_descriptor_page),
                              synthetic_additional_status_page,
-                             sizeof(synthetic_additional_status_page) - 1U);
+                             sizeof(synthetic_additional_status_page) - 1U,
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
     CHECK(error == SES_PARSER_ERR_TRUNCATED);
 
     return true;
@@ -205,7 +239,9 @@ static bool test_malformed_pages(void)
                              synthetic_descriptor_page,
                              sizeof(synthetic_descriptor_page),
                              synthetic_additional_status_page,
-                             sizeof(synthetic_additional_status_page));
+                             sizeof(synthetic_additional_status_page),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
     CHECK(error == SES_PARSER_ERR_MALFORMED);
 
     memcpy(malformed_descriptor, synthetic_descriptor_page,
@@ -220,7 +256,9 @@ static bool test_malformed_pages(void)
                              malformed_descriptor,
                              sizeof(malformed_descriptor),
                              synthetic_additional_status_page,
-                             sizeof(synthetic_additional_status_page));
+                             sizeof(synthetic_additional_status_page),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
     CHECK(error == SES_PARSER_ERR_MALFORMED);
 
     memcpy(malformed_additional, synthetic_additional_status_page,
@@ -233,9 +271,87 @@ static bool test_malformed_pages(void)
                              synthetic_descriptor_page,
                              sizeof(synthetic_descriptor_page),
                              malformed_additional,
-                             sizeof(malformed_additional));
+                             sizeof(malformed_additional),
+                             synthetic_threshold_page,
+                             sizeof(synthetic_threshold_page));
     CHECK(error == SES_PARSER_ERR_MALFORMED);
 
+    return true;
+}
+
+static bool test_component_elements(void)
+{
+    static const uint8_t configuration[] = {
+        0x01, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x06, 0x08,
+        0x50, 0x05, 0x0c, 0xc1, 0x02, 0x05, 0x0b, 0xbf,
+        0x02, 0x01, 0x00, 0x00,
+        0x03, 0x01, 0x00, 0x00,
+        0x07, 0x01, 0x00, 0x00,
+        0x12, 0x01, 0x00, 0x00,
+        0x13, 0x01, 0x00, 0x00,
+        0x19, 0x01, 0x00, 0x00,
+    };
+    static const uint8_t status[] = {
+        0x02, 0x07, 0x00, 0x34, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0xc0, 0x0e, 0xff,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x51, 0xf1,
+        0x00, 0x00, 0x00, 0x00, 0x03, 0xc0, 0x01, 0x80,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x4f, 0x02, 0x03,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x4a, 0x02, 0x3e,
+        0x00, 0x00, 0x00, 0x00, 0x01, 0x19, 0xff, 0xe0,
+    };
+    struct ses_parser_result result;
+    enum ses_parser_error error;
+    const struct ses_parser_component_element *element;
+
+    error = ses_parser_parse(&result, configuration, sizeof(configuration),
+                             status, sizeof(status), NULL, 0U, NULL, 0U,
+                             NULL, 0U);
+    CHECK(error == SES_PARSER_OK);
+    CHECK(result.enclosure_logical_identifier ==
+          UINT64_C(0x50050cc102050bbf));
+    CHECK(result.noncritical && result.critical && result.unrecoverable);
+    CHECK(!result.invalid_operation && !result.information);
+    CHECK(result.component_element_count == 6U);
+
+    element = &result.component_elements[0];
+    CHECK(element->element_type == SES_COMPONENT_POWER_SUPPLY);
+    CHECK(element->identify && element->do_not_remove && element->hot_swap);
+    CHECK(element->fail && element->requested_on && element->off);
+    CHECK(element->dc_overvoltage && element->dc_undervoltage);
+    CHECK(element->dc_overcurrent && element->overtemperature_failure);
+    CHECK(element->temperature_warning && element->ac_failure);
+    CHECK(element->dc_failure);
+
+    element = &result.component_elements[1];
+    CHECK(element->element_type == SES_COMPONENT_COOLING);
+    CHECK(element->value_valid && element->value == 3370);
+
+    element = &result.component_elements[2];
+    CHECK(element->element_type == SES_COMPONENT_CONTROLLER);
+    CHECK(element->is_fault && element->fail && element->report);
+    CHECK(element->hot_swap);
+
+    element = &result.component_elements[3];
+    CHECK(element->element_type == SES_COMPONENT_VOLTAGE);
+    CHECK(element->value_valid && element->value == 515);
+    CHECK(element->fail && element->warning_over &&
+          element->warning_under && element->critical_over &&
+          element->critical_under);
+
+    element = &result.component_elements[4];
+    CHECK(element->element_type == SES_COMPONENT_CURRENT);
+    CHECK(element->value_valid && element->value == 574);
+    CHECK(element->fail && element->warning_over &&
+          element->critical_over);
+
+    element = &result.component_elements[5];
+    CHECK(element->element_type == SES_COMPONENT_SAS_CONNECTOR);
+    CHECK(element->connector_type == 0x19U);
+    CHECK(element->connector_physical_link == 0xffU);
+    CHECK(element->mated && element->fail &&
+          element->connector_overcurrent);
     return true;
 }
 
@@ -256,6 +372,7 @@ int main(void)
 {
     if (!test_live_fixture() || !test_without_descriptor_page() ||
         !test_truncated_pages() || !test_malformed_pages() ||
+        !test_component_elements() ||
         !test_helper_lookups())
         return 1;
     puts("test_ses_parser: ok");

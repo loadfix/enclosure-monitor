@@ -143,15 +143,21 @@ matching drive models and mismatches appear as alerts.
 The hardware panel reports enclosure and HBA firmware, HBA chip and driver
 identity, SAS address, PCI location and IDs, negotiated and maximum PCIe link
 width/speed, queue resources, controller resets/recovery, PCIe AER counters,
-power-supply and fan health, fan speeds, enclosure temperatures,
-voltage/current ranges, and component fault counts. Each SES SAS module is
+SES page-level status flags, enclosure identity, and component fault counts.
+Power supplies include serial, part and firmware inventory; controllers
+include serial, part, firmware and bootloader inventory. Individual fans,
+voltage/current sensors, alarms and SFF-8088 connectors include their
+standards-based status and fault indicators. Each SES SAS module is
 listed with its Linux expander name, vendor/product identity, revision, active
 path, SES status, PHY count, and SAS address. These module records are also
 included in JSON exports. A reduced PCIe link width is shown explicitly.
 Installed temperature sensors are listed individually
-with their SES names, values, status, and over/under-temperature flags; the
-same records are included in JSON exports and enclosure-fault emails. SAS
-details also include negotiated link rate, invalid
+with their SES names, values, configured low/high warning and critical
+thresholds, status, and over/under-temperature flags; the same records are
+included in JSON exports and enclosure-fault emails. Native SAS drive details
+show each target port, local and attached expander addresses, attached PHY,
+link rate and counters, plus background media-scan progress/count and power
+condition transitions. SAS details also include negotiated link rate, invalid
 DWORDs, disparity errors, synchronization losses, and PHY resets.
 HBA width, reset, and PCIe AER samples are retained in
 `/var/lib/enclosure-monitor/hba-history.csv`; the panel shows 24-hour deltas.
@@ -242,3 +248,4 @@ interfaces directly. Interactive and export modes do not execute command-line
 monitoring tools. Daemon email delivery executes only the configured
 sendmail-compatible transport directly, without invoking a shell; on this
 system that reuses the existing Microsoft 365 wrapper used by `smartd`.
+Undocumented vendor-specific SES pages are deliberately not decoded.

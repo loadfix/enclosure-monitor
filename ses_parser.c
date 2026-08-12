@@ -66,10 +66,35 @@ static void ses_set_default_temperature_name(
                    element->ordinal + 1U);
 }
 
-static void ses_set_temperature_name(
-    struct ses_parser_temperature_element *element)
+static bool ses_is_component_type(uint8_t type)
 {
-    const char *start = element->descriptor;
+    switch (type) {
+    case SES_COMPONENT_POWER_SUPPLY:
+    case SES_COMPONENT_COOLING:
+    case SES_COMPONENT_AUDIBLE_ALARM:
+    case SES_COMPONENT_CONTROLLER:
+    case SES_COMPONENT_ENCLOSURE:
+    case SES_COMPONENT_VOLTAGE:
+    case SES_COMPONENT_CURRENT:
+    case SES_COMPONENT_SAS_CONNECTOR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void ses_set_default_component_name(
+    struct ses_parser_component_element *element)
+{
+    (void)snprintf(element->name, sizeof(element->name), "%s %zu",
+                   ses_component_type_name(element->element_type),
+                   element->element_index + 1U);
+}
+
+static bool ses_set_name_from_descriptor(char *name, size_t name_size,
+                                         const char *descriptor)
+{
+    const char *start = descriptor;
     const char *end;
     size_t length;
 
@@ -81,12 +106,27 @@ static void ses_set_temperature_name(
     while (end > start && end[-1] == ' ')
         end--;
     length = (size_t)(end - start);
-    if (length >= sizeof(element->name))
-        length = sizeof(element->name) - 1U;
-    memcpy(element->name, start, length);
-    element->name[length] = '\0';
-    if (element->name[0] == '\0')
-        ses_set_default_temperature_name(element);
+    if (length >= name_size)
+        length = name_size - 1U;
+    memcpy(name, start, length);
+    name[length] = '\0';
+    if (strcmp(name, "NO_NAME") == 0) {
+        start = strstr(descriptor, "LO=");
+        if (start != NULL) {
+            start += 3;
+            end = strchr(start, ';');
+            if (end == NULL)
+                end = start + strlen(start);
+            while (end > start && end[-1] == ' ')
+                end--;
+            length = (size_t)(end - start);
+            if (length >= name_size)
+                length = name_size - 1U;
+            memcpy(name, start, length);
+            name[length] = '\0';
+        }
+    }
+    return name[0] != '\0';
 }
 
 static void ses_set_default_expander_name(
@@ -174,7 +214,8 @@ static enum ses_parser_error ses_validate_page(
 static enum ses_parser_error ses_parse_configuration(
     const uint8_t *page, size_t page_length,
     struct ses_type_header headers[SES_PARSER_MAX_TYPE_HEADERS],
-    size_t *header_count, uint32_t *generation_code)
+    size_t *header_count, uint32_t *generation_code,
+    uint64_t *logical_identifier)
 {
     enum ses_parser_error error;
     size_t declared_length;
@@ -212,6 +253,8 @@ static enum ses_parser_error ses_parse_configuration(
             return SES_PARSER_ERR_BOUNDS;
 
         parsed_headers += additional_headers;
+        if (index == 0U && descriptor_length >= 8U)
+            *logical_identifier = ses_be64(page + next_offset);
         offset = next_offset + descriptor_length;
     }
 
@@ -288,6 +331,105 @@ static void ses_update_temperature_summary(
     result->temperature_element_count++;
 }
 
+static enum ses_parser_error ses_add_component(
+    struct ses_parser_result *result, const struct ses_type_header *header,
+    size_t header_index, size_t element_index, const uint8_t *entry)
+{
+    struct ses_parser_component_element *element;
+    uint8_t type = header->type;
+
+    if (result->component_element_count >=
+        SES_PARSER_MAX_COMPONENT_ELEMENTS)
+        return SES_PARSER_ERR_BOUNDS;
+    element = &result->component_elements[
+        result->component_element_count];
+    memset(element, 0, sizeof(*element));
+    element->element_type = type;
+    element->header_index = header_index;
+    element->element_index = element_index;
+    element->ordinal = result->component_element_count;
+    element->subenclosure_id = header->subenclosure_id;
+    element->status_code = (uint8_t)(entry[0] & 0x0fU);
+    ses_copy_status_name(element->status_name, sizeof(element->status_name),
+                         element->status_code);
+    element->installed =
+        element->status_code != SES_ELEMENT_STATUS_NOT_INSTALLED;
+    element->is_fault = ses_status_code_is_fault(element->status_code);
+    element->identify = (entry[1] & 0x80U) != 0U;
+    ses_set_default_component_name(element);
+
+    switch (type) {
+    case SES_COMPONENT_POWER_SUPPLY:
+        element->do_not_remove = (entry[1] & 0x40U) != 0U;
+        element->dc_overvoltage = (entry[2] & 0x08U) != 0U;
+        element->dc_undervoltage = (entry[2] & 0x04U) != 0U;
+        element->dc_overcurrent = (entry[2] & 0x02U) != 0U;
+        element->hot_swap = (entry[3] & 0x80U) != 0U;
+        element->fail = (entry[3] & 0x40U) != 0U;
+        element->requested_on = (entry[3] & 0x20U) != 0U;
+        element->off = (entry[3] & 0x10U) != 0U;
+        element->overtemperature_failure = (entry[3] & 0x08U) != 0U;
+        element->temperature_warning = (entry[3] & 0x04U) != 0U;
+        element->ac_failure = (entry[3] & 0x02U) != 0U;
+        element->dc_failure = (entry[3] & 0x01U) != 0U;
+        break;
+    case SES_COMPONENT_COOLING: {
+        unsigned speed_factor = (entry[1] >> 3) & 0x03U;
+        unsigned raw_speed = ((unsigned)(entry[1] & 0x07U) << 8) |
+                             entry[2];
+
+        element->do_not_remove = (entry[1] & 0x40U) != 0U;
+        element->hot_swap = (entry[3] & 0x80U) != 0U;
+        element->fail = (entry[3] & 0x40U) != 0U;
+        element->requested_on = (entry[3] & 0x20U) != 0U;
+        element->off = (entry[3] & 0x10U) != 0U;
+        element->value_valid = element->installed && raw_speed != 0U;
+        if (speed_factor == 0U)
+            element->value = (int)(raw_speed * 10U);
+        else if (speed_factor == 1U)
+            element->value = (int)(raw_speed * 10U + 20480U);
+        else if (speed_factor == 2U)
+            element->value = (int)(raw_speed * 100U);
+        else
+            element->value_valid = false;
+        break;
+    }
+    case SES_COMPONENT_CONTROLLER:
+        element->fail = (entry[1] & 0x40U) != 0U;
+        element->do_not_remove = (entry[1] & 0x20U) != 0U;
+        element->report = (entry[2] & 0x01U) != 0U;
+        element->hot_swap = (entry[3] & 0x80U) != 0U;
+        break;
+    case SES_COMPONENT_VOLTAGE:
+        element->fail = (entry[1] & 0x40U) != 0U;
+        element->warning_over = (entry[1] & 0x08U) != 0U;
+        element->warning_under = (entry[1] & 0x04U) != 0U;
+        element->critical_over = (entry[1] & 0x02U) != 0U;
+        element->critical_under = (entry[1] & 0x01U) != 0U;
+        element->value_valid = element->installed;
+        element->value = (int)ses_be16(entry + 2);
+        break;
+    case SES_COMPONENT_CURRENT:
+        element->fail = (entry[1] & 0x40U) != 0U;
+        element->warning_over = (entry[1] & 0x08U) != 0U;
+        element->critical_over = (entry[1] & 0x02U) != 0U;
+        element->value_valid = element->installed;
+        element->value = (int)ses_be16(entry + 2);
+        break;
+    case SES_COMPONENT_SAS_CONNECTOR:
+        element->connector_type = entry[1] & 0x7fU;
+        element->connector_physical_link = entry[2];
+        element->mated = (entry[3] & 0x80U) != 0U;
+        element->fail = (entry[3] & 0x40U) != 0U;
+        element->connector_overcurrent = (entry[3] & 0x20U) != 0U;
+        break;
+    default:
+        break;
+    }
+    result->component_element_count++;
+    return SES_PARSER_OK;
+}
+
 static enum ses_parser_error ses_parse_status(
     const uint8_t *page, size_t page_length,
     const struct ses_type_header *headers, size_t header_count,
@@ -305,6 +447,11 @@ static enum ses_parser_error ses_parse_status(
     if (error != SES_PARSER_OK)
         return error;
 
+    result->invalid_operation = (page[1] & 0x10U) != 0U;
+    result->information = (page[1] & 0x08U) != 0U;
+    result->noncritical = (page[1] & 0x04U) != 0U;
+    result->critical = (page[1] & 0x02U) != 0U;
+    result->unrecoverable = (page[1] & 0x01U) != 0U;
     offset = 8U;
     have_temperature_overall = false;
     global_element_index = 0U;
@@ -383,7 +530,6 @@ static enum ses_parser_error ses_parse_status(
                     if (status_code == SES_ELEMENT_STATUS_OK) {
                         int value = (int)ses_be16(entry + 2);
 
-                        value = (int)(int16_t)value;
                         if (result->aggregates.voltage_ok == 0) {
                             result->aggregates.voltage_min_centivolts = value;
                             result->aggregates.voltage_max_centivolts = value;
@@ -403,7 +549,6 @@ static enum ses_parser_error ses_parse_status(
                     if (status_code == SES_ELEMENT_STATUS_OK) {
                         int value = (int)ses_be16(entry + 2);
 
-                        value = (int)(int16_t)value;
                         if (result->aggregates.current_ok == 0) {
                             result->aggregates.current_min_centiamps = value;
                             result->aggregates.current_max_centiamps = value;
@@ -444,6 +589,12 @@ static enum ses_parser_error ses_parse_status(
             }
             default:
                 break;
+            }
+            if (ses_is_component_type(header->type)) {
+                error = ses_add_component(result, header, header_index,
+                                          element_index, entry);
+                if (error != SES_PARSER_OK)
+                    return error;
             }
 
             offset += 4U;
@@ -519,8 +670,11 @@ static enum ses_parser_error ses_parse_descriptors(
                                       page + offset, descriptor_length,
                                       &element->descriptor_truncated);
                 element->has_descriptor = element->descriptor[0] != '\0';
-                if (element->has_descriptor)
-                    ses_set_temperature_name(element);
+                if (element->has_descriptor &&
+                    !ses_set_name_from_descriptor(
+                        element->name, sizeof(element->name),
+                        element->descriptor))
+                    ses_set_default_temperature_name(element);
                 temperature_index++;
             } else if (headers[header_index].type ==
                        SES_ELEMENT_TYPE_SAS_EXPANDER) {
@@ -538,6 +692,29 @@ static enum ses_parser_error ses_parse_descriptors(
                     ses_copy_c_string(element->name, sizeof(element->name),
                                       element->descriptor);
                 expander_index++;
+            } else if (ses_is_component_type(headers[header_index].type)) {
+                for (size_t component_index = 0;
+                     component_index < result->component_element_count;
+                     component_index++) {
+                    struct ses_parser_component_element *element =
+                        &result->component_elements[component_index];
+
+                    if (element->header_index != header_index ||
+                        element->element_index != element_index)
+                        continue;
+                    ses_copy_trimmed_text(
+                        element->descriptor, sizeof(element->descriptor),
+                        page + offset, descriptor_length,
+                        &element->descriptor_truncated);
+                    element->has_descriptor =
+                        element->descriptor[0] != '\0';
+                    if (element->has_descriptor &&
+                        strncmp(element->descriptor, "NM=", 3U) == 0)
+                        (void)ses_set_name_from_descriptor(
+                            element->name, sizeof(element->name),
+                            element->descriptor);
+                    break;
+                }
             }
 
             offset += descriptor_length;
@@ -603,13 +780,81 @@ static enum ses_parser_error ses_parse_additional_status(
                                        SES_PARSER_ERR_MALFORMED;
 }
 
+static enum ses_parser_error ses_parse_thresholds(
+    const uint8_t *page, size_t page_length,
+    const struct ses_type_header *headers, size_t header_count,
+    uint32_t *generation_code, struct ses_parser_result *result)
+{
+    enum ses_parser_error error;
+    size_t declared_length;
+    size_t offset = 8U;
+
+    error = ses_validate_page(page, page_length, 0x05U, &declared_length,
+                              generation_code);
+    if (error != SES_PARSER_OK)
+        return error;
+    for (size_t header_index = 0; header_index < header_count;
+         header_index++) {
+        if (offset + 4U > declared_length)
+            return SES_PARSER_ERR_MALFORMED;
+        offset += 4U;
+        for (size_t element_index = 0;
+             element_index < headers[header_index].count;
+             element_index++) {
+            const uint8_t *entry;
+
+            if (offset + 4U > declared_length)
+                return SES_PARSER_ERR_MALFORMED;
+            entry = page + offset;
+            if (headers[header_index].type ==
+                SES_ELEMENT_TYPE_TEMPERATURE) {
+                for (size_t index = 0;
+                     index < result->temperature_element_count; index++) {
+                    struct ses_parser_temperature_element *element =
+                        &result->temperature_elements[index];
+
+                    if (element->header_index != header_index ||
+                        element->element_index != element_index)
+                        continue;
+                    element->high_critical_valid = entry[0] != 0U;
+                    element->high_warning_valid = entry[1] != 0U;
+                    element->low_warning_valid = entry[2] != 0U;
+                    element->low_critical_valid = entry[3] != 0U;
+                    element->thresholds_valid =
+                        element->high_critical_valid ||
+                        element->high_warning_valid ||
+                        element->low_warning_valid ||
+                        element->low_critical_valid;
+                    if (element->high_critical_valid)
+                        element->high_critical_celsius =
+                            (int)entry[0] - 20;
+                    if (element->high_warning_valid)
+                        element->high_warning_celsius =
+                            (int)entry[1] - 20;
+                    if (element->low_warning_valid)
+                        element->low_warning_celsius =
+                            (int)entry[2] - 20;
+                    if (element->low_critical_valid)
+                        element->low_critical_celsius =
+                            (int)entry[3] - 20;
+                    break;
+                }
+            }
+            offset += 4U;
+        }
+    }
+    return offset == declared_length ? SES_PARSER_OK :
+                                       SES_PARSER_ERR_MALFORMED;
+}
+
 enum ses_parser_error ses_parser_parse(
     struct ses_parser_result *result,
     const uint8_t *configuration_page, size_t configuration_length,
     const uint8_t *status_page, size_t status_length,
     const uint8_t *descriptor_page, size_t descriptor_length,
     const uint8_t *additional_status_page,
-    size_t additional_status_length)
+    size_t additional_status_length,
+    const uint8_t *threshold_page, size_t threshold_length)
 {
     struct ses_type_header headers[SES_PARSER_MAX_TYPE_HEADERS];
     size_t header_count;
@@ -623,6 +868,8 @@ enum ses_parser_error ses_parser_parse(
     if ((additional_status_page == NULL) !=
         (additional_status_length == 0U))
         return SES_PARSER_ERR_ARGUMENT;
+    if ((threshold_page == NULL) != (threshold_length == 0U))
+        return SES_PARSER_ERR_ARGUMENT;
 
     memset(result, 0, sizeof(*result));
     result->aggregates.temperature_max = INT_MIN;
@@ -632,7 +879,8 @@ enum ses_parser_error ses_parser_parse(
 
     error = ses_parse_configuration(configuration_page, configuration_length,
                                     headers, &header_count,
-                                    &result->configuration_generation_code);
+                                    &result->configuration_generation_code,
+                                    &result->enclosure_logical_identifier);
     if (error != SES_PARSER_OK)
         return error;
 
@@ -658,6 +906,14 @@ enum ses_parser_error ses_parser_parse(
         if (error != SES_PARSER_OK)
             return error;
         result->has_additional_status_page = true;
+    }
+    if (threshold_page != NULL) {
+        error = ses_parse_thresholds(
+            threshold_page, threshold_length, headers, header_count,
+            &result->threshold_generation_code, result);
+        if (error != SES_PARSER_OK)
+            return error;
+        result->has_threshold_page = true;
     }
 
     return SES_PARSER_OK;
@@ -704,6 +960,30 @@ const char *ses_status_code_name(uint8_t status_code)
         return "Not available";
     default:
         return "Reserved";
+    }
+}
+
+const char *ses_component_type_name(uint8_t element_type)
+{
+    switch (element_type) {
+    case SES_COMPONENT_POWER_SUPPLY:
+        return "Power supply";
+    case SES_COMPONENT_COOLING:
+        return "Fan";
+    case SES_COMPONENT_AUDIBLE_ALARM:
+        return "Audible alarm";
+    case SES_COMPONENT_CONTROLLER:
+        return "Controller";
+    case SES_COMPONENT_ENCLOSURE:
+        return "Enclosure";
+    case SES_COMPONENT_VOLTAGE:
+        return "Voltage sensor";
+    case SES_COMPONENT_CURRENT:
+        return "Current sensor";
+    case SES_COMPONENT_SAS_CONNECTOR:
+        return "SAS connector";
+    default:
+        return "SES component";
     }
 }
 

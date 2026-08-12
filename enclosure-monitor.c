@@ -109,6 +109,19 @@ struct slot {
     long sas_disparity_errors;
     long sas_loss_sync;
     long sas_phy_resets;
+    struct em_sas_port_result sas_ports;
+    bool sas_background_scan_present;
+    bool sas_background_scan_active;
+    unsigned sas_background_scan_status;
+    unsigned sas_background_scan_progress_raw;
+    long sas_background_scans;
+    long sas_background_medium_scans;
+    long sas_power_active_transitions;
+    long sas_power_idle_a_transitions;
+    long sas_power_idle_b_transitions;
+    long sas_power_idle_c_transitions;
+    long sas_power_standby_z_transitions;
+    long sas_power_standby_y_transitions;
     bool firmware_mismatch;
     enum severity severity;
 };
@@ -177,6 +190,7 @@ struct enclosure_info {
     char vendor[FIELD_LEN];
     char product[FIELD_LEN];
     char firmware[FIELD_LEN];
+    char serial[FIELD_LEN];
     char hba_model[FIELD_LEN];
     char hba_firmware[FIELD_LEN];
     char hba_bios[FIELD_LEN];
@@ -914,6 +928,8 @@ static void read_enclosure_health(const char *enclosure_path)
     unsigned char status[4096];
     unsigned char element_descriptors[8192];
     unsigned char additional_status[8192];
+    unsigned char thresholds[8192];
+    unsigned char vpd[256];
 
     memset(&enclosure_health, 0, sizeof(enclosure_health));
     enclosure_health.hba_pcie_current_width = -1;
@@ -956,6 +972,19 @@ static void read_enclosure_health(const char *enclosure_path)
         copy_inquiry_field(enclosure_health.firmware,
                            sizeof(enclosure_health.firmware), inquiry + 32, 4);
     }
+    unsigned char serial_command[6] = {0x12, 0x01, 0x80, 0, 0xfc, 0};
+    memset(vpd, 0, sizeof(vpd));
+    if (scsi_execute(descriptor, serial_command, sizeof(serial_command),
+                     vpd, sizeof(vpd), SG_DXFER_FROM_DEV) &&
+        vpd[1] == 0x80) {
+        size_t serial_length = ((size_t)vpd[2] << 8) | vpd[3];
+
+        if (serial_length > sizeof(vpd) - 4U)
+            serial_length = sizeof(vpd) - 4U;
+        copy_inquiry_field(enclosure_health.serial,
+                           sizeof(enclosure_health.serial),
+                           vpd + 4, serial_length);
+    }
 
     if (ses_receive_page(descriptor, 0x01, configuration,
                          sizeof(configuration)) &&
@@ -966,6 +995,8 @@ static void read_enclosure_health(const char *enclosure_path)
         bool has_additional_status = ses_receive_page(
             descriptor, 0x0a, additional_status,
             sizeof(additional_status));
+        bool has_thresholds = ses_receive_page(
+            descriptor, 0x05, thresholds, sizeof(thresholds));
         enum ses_parser_error parse_error = ses_parser_parse(
             &enclosure_health.ses,
             configuration, sizeof(configuration),
@@ -973,7 +1004,9 @@ static void read_enclosure_health(const char *enclosure_path)
             has_descriptors ? element_descriptors : NULL,
             has_descriptors ? sizeof(element_descriptors) : 0,
             has_additional_status ? additional_status : NULL,
-            has_additional_status ? sizeof(additional_status) : 0);
+            has_additional_status ? sizeof(additional_status) : 0,
+            has_thresholds ? thresholds : NULL,
+            has_thresholds ? sizeof(thresholds) : 0);
 
         if (parse_error == SES_PARSER_OK) {
             const struct ses_parser_aggregates *aggregates =
@@ -1242,6 +1275,7 @@ static bool read_scsi_health(struct slot *slot, const char *device_path)
 
     if (scsi_log_sense(descriptor, 0x15, data, sizeof(data))) {
         uint64_t minutes = UINT64_MAX;
+        struct em_background_scan_result background;
 
         if (data[4] == 0 && data[5] == 0 && data[7] >= 4)
             minutes = ((uint64_t)data[8] << 24) |
@@ -1250,12 +1284,43 @@ static bool read_scsi_health(struct slot *slot, const char *device_path)
 
         if (minutes != UINT64_MAX)
             slot->power_on_hours = (long)(minutes / 60);
+        if (em_parse_background_scan(data, sizeof(data), &background) &&
+            background.present) {
+            slot->sas_background_scan_present = true;
+            slot->sas_background_scan_status = background.status;
+            slot->sas_background_scan_active = background.status == 1U;
+            slot->sas_background_scan_progress_raw =
+                background.progress_raw;
+            slot->sas_background_scans = background.scans_performed;
+            slot->sas_background_medium_scans =
+                background.medium_scans_performed;
+        }
     }
     if (scsi_log_sense(descriptor, 0x0e, data, sizeof(data))) {
         uint64_t cycles = em_scsi_parameter_value(data, sizeof(data), 4);
 
         if (cycles != UINT64_MAX)
             slot->power_cycles = (long)cycles;
+    }
+    if (scsi_log_sense(descriptor, 0x1a, data, sizeof(data))) {
+        long *transitions[] = {
+            &slot->sas_power_active_transitions,
+            &slot->sas_power_idle_a_transitions,
+            &slot->sas_power_idle_b_transitions,
+            &slot->sas_power_idle_c_transitions,
+            &slot->sas_power_standby_z_transitions,
+            &slot->sas_power_standby_y_transitions
+        };
+        const unsigned parameters[] = {1, 2, 3, 4, 8, 9};
+
+        for (size_t i = 0;
+             i < sizeof(parameters) / sizeof(parameters[0]); i++) {
+            uint64_t value = em_scsi_parameter_value(
+                data, sizeof(data), parameters[i]);
+
+            if (value != UINT64_MAX && value <= LONG_MAX)
+                *transitions[i] = (long)value;
+        }
     }
 
     long *uncorrected[] = {
@@ -1313,6 +1378,7 @@ static bool read_scsi_health(struct slot *slot, const char *device_path)
 
     if (scsi_log_sense(descriptor, 0x18, data, sizeof(data))) {
         struct em_sas_phy_result phy;
+        struct em_sas_port_result ports;
 
         if (em_parse_sas_phy_log(data, sizeof(data), &phy)) {
             slot->sas_link_rate_mbps = phy.link_rate_mbps;
@@ -1321,6 +1387,8 @@ static bool read_scsi_health(struct slot *slot, const char *device_path)
             slot->sas_loss_sync = phy.loss_sync;
             slot->sas_phy_resets = phy.phy_resets;
         }
+        if (em_parse_sas_ports(data, sizeof(data), &ports))
+            slot->sas_ports = ports;
     }
 
     if (scsi_log_sense(descriptor, 0x19, data, sizeof(data)) &&
@@ -1602,6 +1670,14 @@ static int scan_enclosure(const char *enclosure_path, struct slot *slots,
         slot->sas_disparity_errors = -1;
         slot->sas_loss_sync = -1;
         slot->sas_phy_resets = -1;
+        slot->sas_background_scans = -1;
+        slot->sas_background_medium_scans = -1;
+        slot->sas_power_active_transitions = -1;
+        slot->sas_power_idle_a_transitions = -1;
+        slot->sas_power_idle_b_transitions = -1;
+        slot->sas_power_idle_c_transitions = -1;
+        slot->sas_power_standby_z_transitions = -1;
+        slot->sas_power_standby_y_transitions = -1;
         slot->zfs_read = -1;
         slot->zfs_write = -1;
         slot->zfs_checksum = -1;
@@ -2103,6 +2179,41 @@ static void render_drive_details(const struct slot *slots, int count, int bay)
         print_counter("SAS disparity errors", slot->sas_disparity_errors);
         print_counter("SAS loss of sync", slot->sas_loss_sync);
         print_counter("SAS PHY resets", slot->sas_phy_resets);
+        for (size_t i = 0; i < slot->sas_ports.count; i++) {
+            const struct em_sas_port *port = &slot->sas_ports.ports[i];
+
+            printf("  SAS target port %-8u ",
+                   port->relative_target_port);
+            if (port->attached_sas_address != 0) {
+                if (port->link_rate_mbps > 0)
+                    printf("%.1f Gbit/s, ",
+                           port->link_rate_mbps / 1000.0);
+                printf("local 0x%016" PRIx64 ", expander 0x%016" PRIx64
+                       " PHY %u\n",
+                       port->sas_address, port->attached_sas_address,
+                       port->attached_phy_identifier);
+            } else {
+                printf("unattached, local 0x%016" PRIx64 "\n",
+                       port->sas_address);
+            }
+        }
+        if (slot->sas_background_scan_present)
+            printf("  Background media scan    status %u%s, %.2f%%, "
+                   "%ld scans\n",
+                   slot->sas_background_scan_status,
+                   slot->sas_background_scan_active ? " (active)" : "",
+                   slot->sas_background_scan_progress_raw *
+                       100.0 / 65536.0,
+                   slot->sas_background_scans);
+        if (slot->sas_power_active_transitions >= 0)
+            printf("  Power transitions        active %ld, idle A/B/C "
+                   "%ld/%ld/%ld, standby Z/Y %ld/%ld\n",
+                   slot->sas_power_active_transitions,
+                   slot->sas_power_idle_a_transitions,
+                   slot->sas_power_idle_b_transitions,
+                   slot->sas_power_idle_c_transitions,
+                   slot->sas_power_standby_z_transitions,
+                   slot->sas_power_standby_y_transitions);
     } else {
         print_counter("Reallocated sectors", slot->reallocated);
         print_counter("Pending sectors", slot->pending);
@@ -2367,6 +2478,76 @@ static bool append_text(char *buffer, size_t capacity, size_t *used,
     return true;
 }
 
+static bool ses_descriptor_value(const char *descriptor, const char *key,
+                                 char *value, size_t value_size)
+{
+    char pattern[16];
+    const char *start;
+    const char *end;
+    size_t length;
+
+    if (snprintf(pattern, sizeof(pattern), "%s=", key) >=
+        (int)sizeof(pattern))
+        return false;
+    start = strstr(descriptor, pattern);
+    if (!start)
+        return false;
+    start += strlen(pattern);
+    end = strchr(start, ';');
+    if (!end)
+        end = start + strlen(start);
+    while (end > start && end[-1] == ' ')
+        end--;
+    length = (size_t)(end - start);
+    if (length >= value_size)
+        length = value_size - 1U;
+    memcpy(value, start, length);
+    value[length] = '\0';
+    return value[0] != '\0';
+}
+
+static bool ses_component_has_flags(
+    const struct ses_parser_component_element *element)
+{
+    return element->fail || element->off ||
+           element->overtemperature_failure ||
+           element->temperature_warning || element->ac_failure ||
+           element->dc_failure || element->dc_overvoltage ||
+           element->dc_undervoltage || element->dc_overcurrent ||
+           element->warning_over || element->warning_under ||
+           element->critical_over || element->critical_under ||
+           element->connector_overcurrent;
+}
+
+static void append_ses_component_flags(
+    const struct ses_parser_component_element *element,
+    char *buffer, size_t capacity)
+{
+    size_t used = strlen(buffer);
+
+#define APPEND_COMPONENT_FLAG(field, text)                                    \
+    do {                                                                       \
+        if (element->field)                                                    \
+            append_text(buffer, capacity, &used, "%s%s",                      \
+                        used ? ", " : "", text);                              \
+    } while (0)
+    APPEND_COMPONENT_FLAG(fail, "failure");
+    APPEND_COMPONENT_FLAG(off, "off");
+    APPEND_COMPONENT_FLAG(overtemperature_failure, "over-temperature");
+    APPEND_COMPONENT_FLAG(temperature_warning, "temperature warning");
+    APPEND_COMPONENT_FLAG(ac_failure, "AC failure");
+    APPEND_COMPONENT_FLAG(dc_failure, "DC failure");
+    APPEND_COMPONENT_FLAG(dc_overvoltage, "DC over-voltage");
+    APPEND_COMPONENT_FLAG(dc_undervoltage, "DC under-voltage");
+    APPEND_COMPONENT_FLAG(dc_overcurrent, "DC over-current");
+    APPEND_COMPONENT_FLAG(warning_over, "high warning");
+    APPEND_COMPONENT_FLAG(warning_under, "low warning");
+    APPEND_COMPONENT_FLAG(critical_over, "high critical");
+    APPEND_COMPONENT_FLAG(critical_under, "low critical");
+    APPEND_COMPONENT_FLAG(connector_overcurrent, "connector over-current");
+#undef APPEND_COMPONENT_FLAG
+}
+
 static void append_faulty_temperature_sensors(char *buffer, size_t capacity)
 {
     size_t used = strlen(buffer);
@@ -2399,6 +2580,27 @@ static void append_faulty_temperature_sensors(char *buffer, size_t capacity)
             append_text(buffer, capacity, &used, "; under-temp warning");
         if (sensor->ut_failure)
             append_text(buffer, capacity, &used, "; under-temp failure");
+    }
+}
+
+static void append_faulty_ses_components(char *buffer, size_t capacity)
+{
+    size_t used = strlen(buffer);
+
+    for (size_t i = 0;
+         i < enclosure_health.ses.component_element_count; i++) {
+        const struct ses_parser_component_element *element =
+            &enclosure_health.ses.component_elements[i];
+        char flags[256] = "";
+
+        if (!element->installed ||
+            (!element->is_fault && !ses_component_has_flags(element)))
+            continue;
+        append_ses_component_flags(element, flags, sizeof(flags));
+        append_text(buffer, capacity, &used,
+                    "\nSES component: %s; status %s%s%s",
+                    element->name, element->status_name,
+                    flags[0] ? "; " : "", flags);
     }
 }
 
@@ -2749,6 +2951,7 @@ static void collect_daemon_alerts(const char *enclosure_path,
                  enclosure_health.current_ok,
                  enclosure_health.current_total);
         append_faulty_temperature_sensors(detail, sizeof(detail));
+        append_faulty_ses_components(detail, sizeof(detail));
         add_alert(alerts, capacity, alert_count, id, enclosure_path, SEV_CRIT,
                   notifications.notify_enclosure_fault,
                   fingerprint_text(detail), summary, detail);
@@ -3508,6 +3711,18 @@ static void export_json(const char *enclosure_path,
     json_string(enclosure_health.product);
     printf(",\"firmware\":");
     json_string(enclosure_health.firmware);
+    printf(",\"serial\":");
+    json_string(enclosure_health.serial);
+    printf(",\"logical_identifier\":\"0x%016" PRIx64 "\"",
+           enclosure_health.ses.enclosure_logical_identifier);
+    printf(",\"ses_status_flags\":{\"invalid_operation\":%s,"
+           "\"information\":%s,\"noncritical\":%s,\"critical\":%s,"
+           "\"unrecoverable\":%s}",
+           enclosure_health.ses.invalid_operation ? "true" : "false",
+           enclosure_health.ses.information ? "true" : "false",
+           enclosure_health.ses.noncritical ? "true" : "false",
+           enclosure_health.ses.critical ? "true" : "false",
+           enclosure_health.ses.unrecoverable ? "true" : "false");
     printf(",\"hba_model\":");
     json_string(enclosure_health.hba_model);
     printf(",\"hba_firmware\":");
@@ -3599,6 +3814,72 @@ static void export_json(const char *enclosure_path,
             printf("null");
         putchar('}');
     }
+    printf("],\"ses_components\":[");
+    for (size_t i = 0;
+         i < enclosure_health.ses.component_element_count; i++) {
+        const struct ses_parser_component_element *element =
+            &enclosure_health.ses.component_elements[i];
+
+        if (i)
+            putchar(',');
+        printf("{\"type\":");
+        json_string(ses_component_type_name(element->element_type));
+        printf(",\"index\":%zu,\"name\":", element->element_index);
+        json_string(element->name);
+        printf(",\"status\":");
+        json_string(element->status_name);
+        printf(",\"installed\":%s,\"descriptor\":",
+               element->installed ? "true" : "false");
+        json_string(element->descriptor);
+        printf(",\"value\":");
+        if (element->value_valid)
+            printf("%d", element->value);
+        else
+            printf("null");
+        printf(",\"value_unit\":");
+        if (element->element_type == SES_COMPONENT_COOLING)
+            json_string("rpm");
+        else if (element->element_type == SES_COMPONENT_VOLTAGE)
+            json_string("centivolts");
+        else if (element->element_type == SES_COMPONENT_CURRENT)
+            json_string("centiamps");
+        else
+            printf("null");
+        printf(",\"identify\":%s,\"do_not_remove\":%s,"
+               "\"hot_swap\":%s,\"fail\":%s,\"requested_on\":%s,"
+               "\"off\":%s,\"overtemperature_failure\":%s,"
+               "\"temperature_warning\":%s,\"ac_failure\":%s,"
+               "\"dc_failure\":%s,\"dc_overvoltage\":%s,"
+               "\"dc_undervoltage\":%s,\"dc_overcurrent\":%s,"
+               "\"warning_over\":%s,\"warning_under\":%s,"
+               "\"critical_over\":%s,\"critical_under\":%s,"
+               "\"report\":%s,\"mated\":%s,"
+               "\"connector_overcurrent\":%s,"
+               "\"connector_type\":%u,"
+               "\"connector_physical_link\":%u}",
+               element->identify ? "true" : "false",
+               element->do_not_remove ? "true" : "false",
+               element->hot_swap ? "true" : "false",
+               element->fail ? "true" : "false",
+               element->requested_on ? "true" : "false",
+               element->off ? "true" : "false",
+               element->overtemperature_failure ? "true" : "false",
+               element->temperature_warning ? "true" : "false",
+               element->ac_failure ? "true" : "false",
+               element->dc_failure ? "true" : "false",
+               element->dc_overvoltage ? "true" : "false",
+               element->dc_undervoltage ? "true" : "false",
+               element->dc_overcurrent ? "true" : "false",
+               element->warning_over ? "true" : "false",
+               element->warning_under ? "true" : "false",
+               element->critical_over ? "true" : "false",
+               element->critical_under ? "true" : "false",
+               element->report ? "true" : "false",
+               element->mated ? "true" : "false",
+               element->connector_overcurrent ? "true" : "false",
+               element->connector_type,
+               element->connector_physical_link);
+    }
     printf("],\"psu_total\":%d,\"psu_ok\":%d,\"fan_total\":%d,"
            "\"fan_ok\":%d,\"fan_min_rpm\":%d,\"fan_max_rpm\":%d,"
            "\"temperature_max\":%d,\"voltage_min\":%.2f,"
@@ -3635,11 +3916,38 @@ static void export_json(const char *enclosure_path,
         printf(",\"over_temperature_warning\":%s,"
                "\"over_temperature_failure\":%s,"
                "\"under_temperature_warning\":%s,"
-               "\"under_temperature_failure\":%s}",
+               "\"under_temperature_failure\":%s",
                sensor->ot_warning ? "true" : "false",
                sensor->ot_failure ? "true" : "false",
                sensor->ut_warning ? "true" : "false",
                sensor->ut_failure ? "true" : "false");
+        printf(",\"thresholds\":");
+        if (sensor->thresholds_valid) {
+            printf("{\"low_critical\":");
+            if (sensor->low_critical_valid)
+                printf("%d", sensor->low_critical_celsius);
+            else
+                printf("null");
+            printf(",\"low_warning\":");
+            if (sensor->low_warning_valid)
+                printf("%d", sensor->low_warning_celsius);
+            else
+                printf("null");
+            printf(",\"high_warning\":");
+            if (sensor->high_warning_valid)
+                printf("%d", sensor->high_warning_celsius);
+            else
+                printf("null");
+            printf(",\"high_critical\":");
+            if (sensor->high_critical_valid)
+                printf("%d", sensor->high_critical_celsius);
+            else
+                printf("null");
+            putchar('}');
+        } else {
+            printf("null");
+        }
+        putchar('}');
     }
     printf("]},\"drives\":[");
     for (int i = 0; i < count; i++) {
@@ -3692,7 +4000,7 @@ static void export_json(const char *enclosure_path,
                "\"sas_non_medium_errors\":%ld,"
                "\"sas_link_rate_mbps\":%ld,\"sas_invalid_dwords\":%ld,"
                "\"sas_disparity_errors\":%ld,\"sas_loss_sync\":%ld,"
-               "\"sas_phy_resets\":%ld,\"zfs_pool\":",
+               "\"sas_phy_resets\":%ld",
                slot->firmware_mismatch ? "true" : "false",
                slot->reallocated, slot->pending, slot->uncorrectable,
                slot->sas_grown_defects,
@@ -3701,6 +4009,53 @@ static void export_json(const char *enclosure_path,
                slot->sas_link_rate_mbps, slot->sas_invalid_dwords,
                slot->sas_disparity_errors, slot->sas_loss_sync,
                slot->sas_phy_resets);
+        printf(",\"sas_ports\":[");
+        for (size_t port_index = 0;
+             port_index < slot->sas_ports.count; port_index++) {
+            const struct em_sas_port *port =
+                &slot->sas_ports.ports[port_index];
+
+            if (port_index)
+                putchar(',');
+            printf("{\"relative_target_port\":%u,\"link_rate_mbps\":",
+                   port->relative_target_port);
+            json_long(port->link_rate_mbps);
+            printf(",\"sas_address\":\"0x%016" PRIx64 "\","
+                   "\"attached_sas_address\":\"0x%016" PRIx64 "\","
+                   "\"attached_phy_identifier\":%u,"
+                   "\"invalid_dwords\":%u,\"disparity_errors\":%u,"
+                   "\"loss_sync\":%u,\"phy_resets\":%u}",
+                   port->sas_address, port->attached_sas_address,
+                   port->attached_phy_identifier, port->invalid_dwords,
+                   port->disparity_errors, port->loss_sync,
+                   port->phy_resets);
+        }
+        printf("],\"sas_background_scan\":");
+        if (slot->sas_background_scan_present)
+            printf("{\"status\":%u,\"active\":%s,\"progress\":%.4f,"
+                   "\"scans_performed\":%ld,"
+                   "\"medium_scans_performed\":%ld}",
+                   slot->sas_background_scan_status,
+                   slot->sas_background_scan_active ? "true" : "false",
+                   slot->sas_background_scan_progress_raw *
+                       100.0 / 65536.0,
+                   slot->sas_background_scans,
+                   slot->sas_background_medium_scans);
+        else
+            printf("null");
+        printf(",\"sas_power_transitions\":{\"active\":");
+        json_long(slot->sas_power_active_transitions);
+        printf(",\"idle_a\":");
+        json_long(slot->sas_power_idle_a_transitions);
+        printf(",\"idle_b\":");
+        json_long(slot->sas_power_idle_b_transitions);
+        printf(",\"idle_c\":");
+        json_long(slot->sas_power_idle_c_transitions);
+        printf(",\"standby_z\":");
+        json_long(slot->sas_power_standby_z_transitions);
+        printf(",\"standby_y\":");
+        json_long(slot->sas_power_standby_y_transitions);
+        printf("},\"zfs_pool\":");
         json_string(slot->zfs_pool);
         printf(",\"zfs_vdev\":");
         json_string(slot->zfs_vdev);
@@ -3851,6 +4206,88 @@ static void render_hba_trend(void)
            last_fatal - first_fatal);
 }
 
+static const char *sas_connector_type_name(unsigned type)
+{
+    switch (type) {
+    case 0x04:
+        return "Mini SAS 4x active receptacle (SFF-8088)";
+    default:
+        return NULL;
+    }
+}
+
+static void render_ses_components(uint8_t wanted_type)
+{
+    for (size_t i = 0;
+         i < enclosure_health.ses.component_element_count; i++) {
+        const struct ses_parser_component_element *element =
+            &enclosure_health.ses.component_elements[i];
+        char serial[FIELD_LEN] = "";
+        char part[FIELD_LEN] = "";
+        char firmware[FIELD_LEN] = "";
+        char bootloader[FIELD_LEN] = "";
+        char location[FIELD_LEN] = "";
+        char connector_wwn[FIELD_LEN] = "";
+        char flags[256] = "";
+        bool warning;
+
+        if (element->element_type != wanted_type || !element->installed)
+            continue;
+        (void)ses_descriptor_value(element->descriptor, "SN", serial,
+                                   sizeof(serial));
+        (void)ses_descriptor_value(element->descriptor, "PN", part,
+                                   sizeof(part));
+        (void)ses_descriptor_value(element->descriptor, "F1", firmware,
+                                   sizeof(firmware));
+        (void)ses_descriptor_value(element->descriptor, "BL", bootloader,
+                                   sizeof(bootloader));
+        (void)ses_descriptor_value(element->descriptor, "LO", location,
+                                   sizeof(location));
+        (void)ses_descriptor_value(element->descriptor, "WN", connector_wwn,
+                                   sizeof(connector_wwn));
+        append_ses_component_flags(element, flags, sizeof(flags));
+        warning = strcmp(element->status_name, "OK") != 0 || flags[0];
+
+        printf("  %-24.24s %s%s%s",
+               location[0] ? location : element->name,
+               warning ? severity_color(SEV_WARN) : "",
+               element->status_name,
+               warning ? color_reset() : "");
+        if (element->element_type == SES_COMPONENT_COOLING &&
+            element->value_valid)
+            printf(", %d RPM", element->value);
+        else if (element->element_type == SES_COMPONENT_VOLTAGE &&
+                 element->value_valid)
+            printf(", %.2f V", element->value / 100.0);
+        else if (element->element_type == SES_COMPONENT_CURRENT &&
+                 element->value_valid)
+            printf(", %.2f A", element->value / 100.0);
+        else if (element->element_type == SES_COMPONENT_SAS_CONNECTOR) {
+            const char *connector_type =
+                sas_connector_type_name(element->connector_type);
+
+            if (connector_type)
+                printf(", %s", connector_type);
+            else
+                printf(", type 0x%02x", element->connector_type);
+            printf(", physical link 0x%02x",
+                   element->connector_physical_link);
+            if (connector_wwn[0])
+                printf(", WWN %s", connector_wwn);
+        }
+        if (flags[0])
+            printf(", %s", flags);
+        putchar('\n');
+        if (serial[0] || part[0] || firmware[0] || bootloader[0])
+            printf("    serial %s, part %s, firmware %s%s%s\n",
+                   serial[0] ? serial : "unavailable",
+                   part[0] ? part : "unavailable",
+                   firmware[0] ? firmware : "unavailable",
+                   bootloader[0] ? ", bootloader " : "",
+                   bootloader);
+    }
+}
+
 static void render_hardware(void)
 {
     char queue_depth[32], max_queue_depth[32], reply_queues[32];
@@ -3865,6 +4302,18 @@ static void render_hardware(void)
            enclosure_health.product[0] ? enclosure_health.product : "unknown",
            enclosure_health.firmware[0] ? enclosure_health.firmware :
                                           "unavailable");
+    printf("  Enclosure identity       serial %s, logical ID 0x%016" PRIx64
+           "\n",
+           enclosure_health.serial[0] ? enclosure_health.serial :
+                                         "unavailable",
+           enclosure_health.ses.enclosure_logical_identifier);
+    printf("  SES page status          INVOP=%d INFO=%d NONCRIT=%d CRIT=%d "
+           "UNRECOV=%d\n",
+           enclosure_health.ses.invalid_operation,
+           enclosure_health.ses.information,
+           enclosure_health.ses.noncritical,
+           enclosure_health.ses.critical,
+           enclosure_health.ses.unrecoverable);
     printf("  HBA                      %s, firmware %s, BIOS %s\n",
            enclosure_health.hba_model[0] ? enclosure_health.hba_model :
                                            "unknown",
@@ -3958,6 +4407,14 @@ static void render_hardware(void)
             printf(", additional status unavailable");
         putchar('\n');
     }
+    render_ses_components(SES_COMPONENT_CONTROLLER);
+    render_ses_components(SES_COMPONENT_POWER_SUPPLY);
+    render_ses_components(SES_COMPONENT_COOLING);
+    render_ses_components(SES_COMPONENT_VOLTAGE);
+    render_ses_components(SES_COMPONENT_CURRENT);
+    render_ses_components(SES_COMPONENT_SAS_CONNECTOR);
+    render_ses_components(SES_COMPONENT_AUDIBLE_ALARM);
+    render_ses_components(SES_COMPONENT_ENCLOSURE);
     printf("  Power supplies           %d/%d healthy\n",
            enclosure_health.psu_ok, enclosure_health.psu_total);
     printf("  Fans                     %d/%d healthy, %d-%d RPM\n",
@@ -3996,6 +4453,28 @@ static void render_hardware(void)
             printf(", %dC", sensor->temperature_celsius);
         else
             printf(", temperature unavailable");
+        if (sensor->thresholds_valid) {
+            printf(", limits low ");
+            if (sensor->low_critical_valid)
+                printf("%dC", sensor->low_critical_celsius);
+            else
+                printf("n/a");
+            putchar('/');
+            if (sensor->low_warning_valid)
+                printf("%dC", sensor->low_warning_celsius);
+            else
+                printf("n/a");
+            printf(", high ");
+            if (sensor->high_warning_valid)
+                printf("%dC", sensor->high_warning_celsius);
+            else
+                printf("n/a");
+            putchar('/');
+            if (sensor->high_critical_valid)
+                printf("%dC", sensor->high_critical_celsius);
+            else
+                printf("n/a");
+        }
         printf("%s\n", flags);
     }
     printf("  Voltage sensors          %d/%d healthy, %.2f-%.2f V\n",

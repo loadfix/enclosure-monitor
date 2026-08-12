@@ -100,3 +100,102 @@ bool em_parse_sas_phy_log(const uint8_t *page, size_t size,
 #undef READ_BE32
     return true;
 }
+
+static uint32_t em_read_be32(const uint8_t *data)
+{
+    return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+           ((uint32_t)data[2] << 8) | data[3];
+}
+
+bool em_parse_sas_ports(const uint8_t *page, size_t size,
+                        struct em_sas_port_result *result)
+{
+    static const long rates[] = {
+        [8] = 1500, [9] = 3000, [10] = 6000,
+        [11] = 12000, [12] = 22500
+    };
+    size_t end;
+    size_t offset = 4U;
+
+    if (!page || !result || size < 4U || (page[0] & 0x3fU) != 0x18U)
+        return false;
+    end = (size_t)(((unsigned)page[2] << 8) | page[3]) + 4U;
+    if (end > size)
+        return false;
+    memset(result, 0, sizeof(*result));
+    while (offset < end) {
+        size_t parameter_length;
+        const uint8_t *data;
+        unsigned rate;
+        struct em_sas_port *port;
+
+        if (offset + 4U > end)
+            return false;
+        parameter_length = page[offset + 3U];
+        if (parameter_length > end - offset - 4U)
+            return false;
+        data = page + offset + 4U;
+        if (parameter_length >= 48U && (data[0] & 0x0fU) == 0x06U) {
+            if (result->count >= EM_MAX_SAS_PORTS)
+                return false;
+            port = &result->ports[result->count++];
+            port->relative_target_port =
+                ((unsigned)page[offset] << 8) | page[offset + 1U];
+            rate = data[9] & 0x0fU;
+            port->link_rate_mbps = -1;
+            if (rate < sizeof(rates) / sizeof(rates[0]) &&
+                rates[rate] > 0)
+                port->link_rate_mbps = rates[rate];
+            port->sas_address = em_read_be64(data + 12U);
+            port->attached_sas_address = em_read_be64(data + 20U);
+            port->attached_phy_identifier = data[28U];
+            port->invalid_dwords = em_read_be32(data + 32U);
+            port->disparity_errors = em_read_be32(data + 36U);
+            port->loss_sync = em_read_be32(data + 40U);
+            port->phy_resets = em_read_be32(data + 44U);
+        }
+        offset += 4U + parameter_length;
+    }
+    return offset == end;
+}
+
+bool em_parse_background_scan(const uint8_t *page, size_t size,
+                              struct em_background_scan_result *result)
+{
+    size_t end;
+    size_t offset = 4U;
+
+    if (!page || !result || size < 4U || (page[0] & 0x3fU) != 0x15U)
+        return false;
+    end = (size_t)(((unsigned)page[2] << 8) | page[3]) + 4U;
+    if (end > size)
+        return false;
+    memset(result, 0, sizeof(*result));
+    while (offset < end) {
+        unsigned parameter;
+        size_t parameter_length;
+        const uint8_t *data;
+
+        if (offset + 4U > end)
+            return false;
+        parameter = ((unsigned)page[offset] << 8) | page[offset + 1U];
+        parameter_length = page[offset + 3U];
+        if (parameter_length > end - offset - 4U)
+            return false;
+        data = page + offset + 4U;
+        if (parameter == 0U && parameter_length >= 12U) {
+            result->present = true;
+            result->accumulated_power_on_minutes = em_read_be32(data);
+            result->status = data[5U];
+            result->scans_performed =
+                (uint16_t)(((uint16_t)data[6U] << 8) | data[7U]);
+            result->progress_raw =
+                (uint16_t)(((uint16_t)data[8U] << 8) | data[9U]);
+            result->medium_scans_performed =
+                (uint16_t)(((uint16_t)data[10U] << 8) | data[11U]);
+            return true;
+        }
+        offset += 4U + parameter_length;
+    }
+    return true;
+}

@@ -55,7 +55,11 @@ toggles the alert summary, which is hidden by default.
 .B h
 toggles enclosure, SAS module, sensor, and HBA hardware information. SAS
 module rows include Linux expander identity, revision, active-path status,
-SES health, PHY count, and SAS address.
+SES health, PHY count, and SAS address. The panel also lists SES page flags,
+enclosure and component inventory, individual fans and electrical sensors,
+SFF-8088 connectors, and temperature thresholds. Native SAS drive details
+include both target ports, attached expander/PHY, background media scans, and
+power-condition transitions.
 .SH CONFIGURATION
 The default configuration file is
 .IR /etc/enclosure-monitor.conf .
