@@ -1,0 +1,18 @@
+enclosure-monitor (1.0.2) noble; urgency=medium
+
+  * Reuse the Microsoft 365 sendmail wrapper configured for smartd.
+
+ -- Ben <ben@ayrton.com.au>  Wed, 12 Aug 2026 14:08:00 +1000
+
+enclosure-monitor (1.0.1) noble; urgency=medium
+
+  * Pass recipients as sendmail envelope arguments so local aliases resolve.
+
+ -- Ben <ben@ayrton.com.au>  Wed, 12 Aug 2026 14:04:43 +1000
+
+enclosure-monitor (1.0.0) noble; urgency=medium
+
+  * Initial Debian package.
+  * Include the interactive dashboard, exports, and notification daemon.
+
+ -- Ben <ben@ayrton.com.au>  Wed, 12 Aug 2026 13:59:48 +1000

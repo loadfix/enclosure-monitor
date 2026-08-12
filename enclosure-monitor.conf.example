@@ -1,0 +1,25 @@
+# SMART and temperature thresholds used by the health scorer.
+warn_reallocated=1
+crit_pending=1
+warn_uncorrectable=1
+warn_temperature=45
+crit_temperature=55
+
+# Daemon polling and repeat notification intervals, in seconds.
+daemon_interval=300
+reminder_interval=86400
+mail_timeout=30
+
+# Conditions that generate email. Drive warning/critical states are calculated
+# using the thresholds above plus SMART, ZFS, and SES health.
+notify_warning=true
+notify_critical=true
+notify_unknown=false
+notify_firmware_mismatch=true
+notify_enclosure_fault=true
+
+# Mail is submitted to this host's Microsoft 365 sendmail-compatible wrapper
+# without invoking a shell. The wrapper resolves root to its configured
+# recipient.
+mail_to=root
+sendmail_path=/usr/local/sbin/m365-sendmail

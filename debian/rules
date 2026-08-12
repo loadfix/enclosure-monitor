@@ -1,0 +1,13 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -D -m 0755 enclosure-monitor \
+		debian/enclosure-monitor/usr/sbin/enclosure-monitor
+	install -D -m 0644 enclosure-monitor.conf.example \
+		debian/enclosure-monitor/etc/enclosure-monitor.conf
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start

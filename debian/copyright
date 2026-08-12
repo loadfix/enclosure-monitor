@@ -1,0 +1,8 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: enclosure-monitor
+Source: local
+
+Files: *
+Copyright: 2026 Ben
+License: private-use
+ This software has not been licensed for redistribution.

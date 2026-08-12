@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+enclosure-monitor --help | grep -q -- '--daemon'
+test -x /usr/sbin/enclosure-monitor
+test -f /lib/systemd/system/enclosure-monitor.service ||
+    test -f /usr/lib/systemd/system/enclosure-monitor.service

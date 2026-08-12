@@ -1,0 +1,196 @@
+# Disk Enclosure Monitor
+
+Terminal dashboard for Linux SES disk enclosures. It auto-discovers the
+enclosure with the most slots, maps each bay through sysfs, and reads SMART
+health, firmware, self-test history, lifetime workload, link diagnostics,
+temperature, media errors, ZFS state, and SES enclosure sensors.
+
+## Build and run
+
+```sh
+make
+sudo ./enclosure-monitor
+```
+
+Press `i` and enter a bay number to display detailed drive identity, SMART
+counters, and a plain-language assessment below the enclosure. The selection
+remains visible across refreshes and terminal resizes. Press `r` to refresh
+immediately or `q` to quit. The default automatic refresh interval is 30
+seconds:
+
+```sh
+sudo ./enclosure-monitor --interval 60
+```
+
+For a non-interactive snapshot:
+
+```sh
+sudo ./enclosure-monitor --once
+```
+
+## Daemon and email alerts
+
+Daemon mode runs in the foreground for systemd, checks every populated
+enclosure, and logs lifecycle events to the journal:
+
+```sh
+sudo ./enclosure-monitor --daemon
+```
+
+The daemon sends a consolidated email when a configured condition is first
+detected, changes severity, or recovers. Unresolved alerts are repeated after
+`reminder_interval`; set it to `0` to disable reminders. Alert state is
+persisted in `/var/lib/enclosure-monitor/daemon-state.tsv`, so restarting the
+service does not resend unchanged problems. `mail_timeout` bounds delivery so
+a stuck transport cannot stop health checks or delay service shutdown
+indefinitely.
+
+This host's existing SMART mail route is reused. Mail is submitted directly to
+the sendmail-compatible interface without a shell:
+
+```ini
+mail_to=root
+sendmail_path=/usr/local/sbin/m365-sendmail
+```
+
+This is the same Microsoft 365 wrapper used by `smartd` through
+`/usr/bin/mail`; it maps `root` to the configured administrator address. Test
+delivery after configuring the service:
+
+```sh
+sudo ./enclosure-monitor --test-email
+```
+
+Install and start the supplied systemd unit:
+
+```sh
+sudo install -m 0755 enclosure-monitor /usr/local/sbin/enclosure-monitor
+sudo install -m 0644 enclosure-monitor.service \
+  /etc/systemd/system/enclosure-monitor.service
+sudo install -m 0644 enclosure-monitor.conf.example \
+  /etc/enclosure-monitor.conf
+sudo install -D -m 0644 README.md \
+  /usr/local/share/doc/enclosure-monitor/README.md
+sudo systemctl daemon-reload
+sudo systemctl enable --now enclosure-monitor.service
+```
+
+The service remains in the foreground, handles `SIGTERM` cleanly, monitors all
+discovered populated enclosures, and writes operational messages to
+`journalctl -u enclosure-monitor.service`.
+
+### Debian package
+
+Install a locally built package, review the conffile, test mail, and then
+explicitly enable the service:
+
+```sh
+sudo apt install ./enclosure-monitor_1.0.2_amd64.deb
+sudo editor /etc/enclosure-monitor.conf
+sudo enclosure-monitor --test-email
+sudo systemctl enable --now enclosure-monitor.service
+```
+
+Package installation intentionally does not enable or start the daemon.
+
+## Controls
+
+| Key | Action |
+|---|---|
+| Arrow keys | Select a bay and show its details |
+| `i` | Select a bay by number |
+| `l` | Toggle the selected bay's locate LED after confirmation |
+| `t` | Start a short or long SMART test after confirmation |
+| `h` | Toggle enclosure, sensor, expander, and HBA health |
+| `e` | Load matching journal events from the last 24 hours |
+| `w` | Toggle the guided ZFS replacement workflow |
+| `f` | Toggle all drives or problems-only filtering |
+| `s` | Sort by bay, severity, or temperature |
+| `n` | Switch to the next populated enclosure |
+| `r` | Refresh disk information immediately |
+| `q` | Quit |
+
+The dashboard correlates drive WWNs with ZFS pool and vdev membership. Detailed
+views include ZFS state and error counters, SMART test status, enclosure state,
+drive interface, and 24-hour temperature and media-error trends. ATA/SATA
+drives report native ATA SMART attributes; SAS drives report VPD identity,
+grown defects, power-on time, start/stop cycles, and SCSI read/write/verify
+error counters. Both interfaces report firmware, sector geometry, form factor,
+rotation rate, provisioning, workload statistics, temperature limits and
+retained peaks, and self-test history. Firmware revisions are compared across
+matching drive models and mismatches appear as alerts.
+
+The hardware panel reports enclosure/expander and HBA firmware, power-supply
+and fan health, fan speeds, enclosure temperatures, voltage/current ranges,
+and component fault counts. SAS details also include negotiated link rate,
+invalid DWORDs, disparity errors, synchronization losses, and PHY resets.
+
+## History and alerts
+
+Samples are written every five minutes to
+`/var/lib/enclosure-monitor/history.csv` and retained for 90 days. Health-state
+changes are displayed in the dashboard and written to the system journal.
+Daemon mode additionally sends stateful email notifications.
+
+## Export
+
+Produce snapshots for scripts and monitoring systems:
+
+```sh
+sudo ./enclosure-monitor --export json
+sudo ./enclosure-monitor --export csv
+```
+
+## Threshold configuration
+
+The optional `/etc/enclosure-monitor.conf` supports:
+
+```ini
+warn_reallocated=1
+crit_pending=1
+warn_uncorrectable=1
+warn_temperature=45
+crit_temperature=55
+
+daemon_interval=300
+reminder_interval=86400
+mail_timeout=30
+notify_warning=true
+notify_critical=true
+notify_unknown=false
+notify_firmware_mismatch=true
+notify_enclosure_fault=true
+mail_to=root
+sendmail_path=/usr/local/sbin/m365-sendmail
+```
+
+Use another file with `--config PATH`. An example is included as
+`enclosure-monitor.conf.example`. `--interval` overrides `daemon_interval`
+when explicitly supplied.
+
+Warning and critical drive states use the configured numeric thresholds plus
+SMART overall health, SES slot status, and ZFS state/error counters. Firmware
+and enclosure-component alerts can be enabled independently. Unknown SMART
+states are disabled by default to avoid noisy notifications for unsupported
+devices.
+
+The dashboard immediately responds to terminal resize events. It uses up to six
+columns of bay cards, reflows to fewer columns as the terminal narrows, and
+falls back to a table when only one card would fit. Resizing redraws cached
+information without rereading every disk. Bay numbers shown on screen are the
+one-based front-panel equivalents of the enclosure's zero-based SES slot
+numbers.
+
+## Requirements
+
+- Linux with SES enclosure support exposed under `/sys/class/enclosure`
+- Root access for complete SMART information
+- Runtime libraries: `libatasmart`, `libzfs`, and `libsystemd`
+- Build tools: a C11 compiler, Make, and pkg-config
+- Build headers: `libatasmart-dev`, `libzfslinux-dev`, and `libsystemd-dev`
+
+SMART, ZFS, journal, SES, and locate-LED access use library or kernel
+interfaces directly. Interactive and export modes do not execute command-line
+monitoring tools. Daemon email delivery executes only the configured
+sendmail-compatible transport directly, without invoking a shell; on this
+system that reuses the existing Microsoft 365 wrapper used by `smartd`.

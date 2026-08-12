@@ -1,0 +1,23 @@
+[Unit]
+Description=Disk enclosure health monitor
+Documentation=file:/usr/share/doc/enclosure-monitor/README.md
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/enclosure-monitor.conf
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/enclosure-monitor --daemon
+Restart=on-failure
+RestartSec=30s
+StateDirectory=enclosure-monitor
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/enclosure-monitor
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

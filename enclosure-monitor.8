@@ -1,0 +1,67 @@
+.TH ENCLOSURE-MONITOR 8 "12 August 2026" "enclosure-monitor 1.0.2" "System Administration"
+.SH NAME
+enclosure-monitor \- monitor Linux SES disk enclosures
+.SH SYNOPSIS
+.B enclosure-monitor
+.RI [ options ]
+.SH DESCRIPTION
+.B enclosure-monitor
+maps block devices to physical SES enclosure bays and reports ATA, SATA, SAS,
+ZFS, firmware, temperature, media-error, and enclosure-sensor health.
+It can run as an interactive terminal dashboard, export snapshots, or operate
+as a foreground notification daemon under systemd.
+.SH OPTIONS
+.TP
+.BI \-\-interval " seconds"
+Set the dashboard refresh or daemon polling interval.
+.TP
+.BI \-\-enclosure " path"
+Monitor a specific sysfs enclosure path.
+.TP
+.B \-\-once
+Print one dashboard snapshot and exit.
+.TP
+.BI \-\-export " json|csv"
+Write one machine-readable snapshot and exit.
+.TP
+.BI \-\-config " path"
+Read configuration from the specified file.
+.TP
+.B \-\-daemon
+Run continuously in the foreground, persist alert state, and send configured
+health notifications.
+.TP
+.B \-\-test\-email
+Submit a test message through the configured sendmail-compatible transport.
+.TP
+.B \-\-help
+Display command-line usage.
+.SH CONFIGURATION
+The default configuration file is
+.IR /etc/enclosure-monitor.conf .
+It defines SMART and temperature thresholds, daemon and reminder intervals,
+notification categories, the recipient, and the sendmail-compatible transport.
+See the installed file for documented defaults.
+.SH FILES
+.TP
+.I /etc/enclosure-monitor.conf
+Health, daemon, and notification configuration.
+.TP
+.I /var/lib/enclosure-monitor/history.csv
+Retained health samples.
+.TP
+.I /var/lib/enclosure-monitor/daemon-state.tsv
+Persistent notification state used to suppress duplicate mail after restarts.
+.TP
+.I /usr/lib/systemd/system/enclosure-monitor.service
+Packaged systemd service.
+.SH SYSTEMD
+The package installs but does not automatically enable or start the service.
+After reviewing the configuration and testing email delivery, enable it with:
+.PP
+.EX
+systemctl enable \-\-now enclosure-monitor.service
+.EE
+.SH SEE ALSO
+.BR smartd (8),
+.BR systemctl (1)

@@ -1,0 +1,27 @@
+Source: enclosure-monitor
+Section: admin
+Priority: optional
+Maintainer: Ben <ben@ayrton.com.au>
+Build-Depends:
+ debhelper-compat (= 13),
+ libatasmart-dev,
+ libsystemd-dev,
+ libzfslinux-dev,
+ pkg-config,
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: enclosure-monitor
+Architecture: any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+Recommends:
+ default-mta | mail-transport-agent,
+Description: terminal and daemon monitor for Linux SES disk enclosures
+ Enclosure Monitor maps Linux block devices to physical SES enclosure bays
+ and reports ATA/SATA and SAS health, firmware, self-tests, temperatures,
+ media errors, ZFS membership, and enclosure sensors.
+ .
+ It provides an interactive terminal dashboard, JSON and CSV snapshots, and
+ a systemd-compatible daemon with stateful email notifications.

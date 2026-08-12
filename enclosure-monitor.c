@@ -1,0 +1,3834 @@
+#define _GNU_SOURCE
+
+#include <stddef.h>
+#include <atasmart.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <libzfs.h>
+#include <poll.h>
+#include <scsi/sg.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <syslog.h>
+#include <sys/ioctl.h>
+#include <systemd/sd-journal.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_SLOTS 128
+#define FIELD_LEN 128
+#define CARD_WIDTH 20
+#define HISTORY_DIR "/var/lib/enclosure-monitor"
+#define HISTORY_FILE HISTORY_DIR "/history.csv"
+#define DAEMON_STATE_FILE HISTORY_DIR "/daemon-state.tsv"
+#define HISTORY_INTERVAL 300
+#define HISTORY_RETENTION (90 * 24 * 60 * 60)
+#define MAX_ALERTS (MAX_SLOTS * 2 * 16 + 32)
+#define MAIL_BODY_SIZE 65536
+#define DEFAULT_MAIL_TIMEOUT 30
+
+enum severity {
+    SEV_EMPTY,
+    SEV_OK,
+    SEV_WARN,
+    SEV_CRIT,
+    SEV_UNKNOWN
+};
+
+struct slot {
+    int ses_slot;
+    char device[NAME_MAX + 1];
+    char enclosure_status[FIELD_LEN];
+    char model[FIELD_LEN];
+    char serial[FIELD_LEN];
+    char wwn[FIELD_LEN];
+    char interface[FIELD_LEN];
+    char firmware[FIELD_LEN];
+    char self_test_history[FIELD_LEN];
+    char form_factor[FIELD_LEN];
+    char provisioning[FIELD_LEN];
+    char capacity[FIELD_LEN];
+    char smart_health[FIELD_LEN];
+    char smart_test[FIELD_LEN];
+    char zfs_pool[FIELD_LEN];
+    char zfs_vdev[FIELD_LEN];
+    char zfs_state[FIELD_LEN];
+    long zfs_read;
+    long zfs_write;
+    long zfs_checksum;
+    int locate;
+    long reallocated;
+    long pending;
+    long uncorrectable;
+    long temperature;
+    long power_on_hours;
+    long power_cycles;
+    long crc_errors;
+    long sas_read_uncorrected;
+    long sas_write_uncorrected;
+    long sas_verify_uncorrected;
+    long sas_non_medium_errors;
+    long sas_grown_defects;
+    long logical_block_size;
+    long physical_block_size;
+    long rotational;
+    long rpm;
+    long load_cycles;
+    uint64_t blocks_read;
+    uint64_t blocks_written;
+    uint64_t read_commands;
+    uint64_t write_commands;
+    long temperature_trip;
+    long sas_link_rate_mbps;
+    long sas_invalid_dwords;
+    long sas_disparity_errors;
+    long sas_loss_sync;
+    long sas_phy_resets;
+    bool firmware_mismatch;
+    enum severity severity;
+};
+
+struct thresholds {
+    long warn_reallocated;
+    long crit_pending;
+    long warn_uncorrectable;
+    long warn_temperature;
+    long crit_temperature;
+};
+
+struct notification_config {
+    long daemon_interval;
+    long reminder_interval;
+    long mail_timeout;
+    bool notify_warning;
+    bool notify_critical;
+    bool notify_unknown;
+    bool notify_firmware_mismatch;
+    bool notify_enclosure_fault;
+    char mail_to[1024];
+    char sendmail_path[PATH_MAX];
+    char state_file[PATH_MAX];
+};
+
+struct alert {
+    char id[256];
+    char source[256];
+    enum severity severity;
+    bool enabled;
+    char summary[256];
+    char detail[1024];
+};
+
+struct alert_state {
+    char id[256];
+    char source[256];
+    enum severity severity;
+    time_t last_sent;
+    char summary[256];
+};
+
+struct enclosure_info {
+    char vendor[FIELD_LEN];
+    char product[FIELD_LEN];
+    char firmware[FIELD_LEN];
+    char hba_model[FIELD_LEN];
+    char hba_firmware[FIELD_LEN];
+    char hba_bios[FIELD_LEN];
+    int psu_total;
+    int psu_ok;
+    int fan_total;
+    int fan_ok;
+    int fan_min_rpm;
+    int fan_max_rpm;
+    int temperature_total;
+    int temperature_ok;
+    int temperature_max;
+    int voltage_total;
+    int voltage_ok;
+    int voltage_min_centivolts;
+    int voltage_max_centivolts;
+    int current_total;
+    int current_ok;
+    int current_min_centiamps;
+    int current_max_centiamps;
+    int fault_count;
+};
+
+static struct thresholds limits = {
+    .warn_reallocated = 1,
+    .crit_pending = 1,
+    .warn_uncorrectable = 1,
+    .warn_temperature = 45,
+    .crit_temperature = 55
+};
+
+static struct notification_config notifications = {
+    .daemon_interval = 300,
+    .reminder_interval = 86400,
+    .mail_timeout = DEFAULT_MAIL_TIMEOUT,
+    .notify_warning = true,
+    .notify_critical = true,
+    .notify_unknown = false,
+    .notify_firmware_mismatch = true,
+    .notify_enclosure_fault = true,
+    .mail_to = "root",
+    .sendmail_path = "/usr/local/sbin/m365-sendmail",
+    .state_file = DAEMON_STATE_FILE
+};
+
+static volatile sig_atomic_t stop_requested;
+static volatile sig_atomic_t resize_requested;
+static struct termios original_termios;
+static bool termios_changed;
+static bool use_color;
+static char runtime_warning[256];
+static char detail_events[8192];
+static bool show_replacement_workflow;
+static bool filter_problems;
+static int sort_mode;
+static bool show_hardware_panel;
+static struct enclosure_info enclosure_health;
+static time_t last_history_sample;
+
+static void handle_signal(int signal_number)
+{
+    (void)signal_number;
+    stop_requested = 1;
+}
+
+static void handle_resize(int signal_number)
+{
+    (void)signal_number;
+    resize_requested = 1;
+}
+
+static bool install_signal_handler(int signal_number,
+                                   void (*handler)(int))
+{
+    struct sigaction action;
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = handler;
+    sigemptyset(&action.sa_mask);
+    return sigaction(signal_number, &action, NULL) == 0;
+}
+
+static void restore_terminal(void)
+{
+    if (termios_changed)
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &original_termios);
+    if (use_color)
+        printf("\033[0m\033[?25h");
+}
+
+static void trim(char *value)
+{
+    char *start = value;
+    char *end;
+
+    while (isspace((unsigned char)*start))
+        start++;
+    if (start != value)
+        memmove(value, start, strlen(start) + 1);
+
+    end = value + strlen(value);
+    while (end > value && isspace((unsigned char)end[-1]))
+        end--;
+    *end = '\0';
+}
+
+static bool read_text_file(const char *path, char *buffer, size_t size)
+{
+    FILE *file = fopen(path, "r");
+
+    if (!file)
+        return false;
+    if (!fgets(buffer, (int)size, file)) {
+        fclose(file);
+        return false;
+    }
+    fclose(file);
+    trim(buffer);
+    return true;
+}
+
+static bool is_number(const char *value)
+{
+    if (!*value)
+        return false;
+    for (; *value; value++) {
+        if (!isdigit((unsigned char)*value))
+            return false;
+    }
+    return true;
+}
+
+static bool build_path(char *output, size_t size, const char *base,
+                       const char *component, const char *suffix)
+{
+    size_t base_length = strlen(base);
+    size_t component_length = strlen(component);
+    size_t suffix_length = strlen(suffix);
+    size_t needed = base_length + 1 + component_length + suffix_length + 1;
+
+    if (needed > size)
+        return false;
+    memcpy(output, base, base_length);
+    output[base_length] = '/';
+    memcpy(output + base_length + 1, component, component_length);
+    memcpy(output + base_length + 1 + component_length, suffix,
+           suffix_length + 1);
+    return true;
+}
+
+static bool append_path(char *output, size_t size, const char *base,
+                        const char *suffix)
+{
+    size_t base_length = strlen(base);
+    size_t suffix_length = strlen(suffix);
+
+    if (base_length + suffix_length + 1 > size)
+        return false;
+    memcpy(output, base, base_length);
+    memcpy(output + base_length, suffix, suffix_length + 1);
+    return true;
+}
+
+static int count_slots(const char *enclosure_path)
+{
+    DIR *directory = opendir(enclosure_path);
+    struct dirent *entry;
+    int count = 0;
+
+    if (!directory)
+        return -1;
+    while ((entry = readdir(directory)) != NULL) {
+        if (is_number(entry->d_name))
+            count++;
+    }
+    closedir(directory);
+    return count;
+}
+
+static int count_attached_devices(const char *enclosure_path)
+{
+    DIR *directory = opendir(enclosure_path);
+    struct dirent *entry;
+    int count = 0;
+
+    if (!directory)
+        return -1;
+    while ((entry = readdir(directory)) != NULL) {
+        char block_path[PATH_MAX + NAME_MAX + 32];
+        DIR *block_directory;
+
+        if (!is_number(entry->d_name))
+            continue;
+        if (!build_path(block_path, sizeof(block_path), enclosure_path,
+                        entry->d_name, "/device/block"))
+            continue;
+        block_directory = opendir(block_path);
+        if (!block_directory)
+            continue;
+        while ((entry = readdir(block_directory)) != NULL) {
+            if (entry->d_name[0] != '.') {
+                count++;
+                break;
+            }
+        }
+        closedir(block_directory);
+    }
+    closedir(directory);
+    return count;
+}
+
+static bool find_enclosure(char *path, size_t size)
+{
+    const char *root = "/sys/class/enclosure";
+    DIR *directory = opendir(root);
+    struct dirent *entry;
+    int best_count = 0;
+    int best_attached = -1;
+
+    if (!directory)
+        return false;
+    while ((entry = readdir(directory)) != NULL) {
+        char candidate[512];
+        int count;
+        int attached;
+
+        if (entry->d_name[0] == '.')
+            continue;
+        if (!build_path(candidate, sizeof(candidate), root, entry->d_name, ""))
+            continue;
+        count = count_slots(candidate);
+        attached = count_attached_devices(candidate);
+        if (attached > best_attached ||
+            (attached == best_attached && count > best_count)) {
+            best_attached = attached;
+            best_count = count;
+            if (strlen(candidate) >= size)
+                continue;
+            memcpy(path, candidate, strlen(candidate) + 1);
+        }
+    }
+    closedir(directory);
+    return best_count > 0;
+}
+
+static int discover_populated_enclosures(char paths[][PATH_MAX], int maximum)
+{
+    const char *root = "/sys/class/enclosure";
+    DIR *directory = opendir(root);
+    struct dirent *entry;
+    int count = 0;
+
+    if (!directory)
+        return 0;
+    while ((entry = readdir(directory)) != NULL && count < maximum) {
+        char candidate[PATH_MAX];
+
+        if (entry->d_name[0] == '.')
+            continue;
+        if (!build_path(candidate, sizeof(candidate), root, entry->d_name, ""))
+            continue;
+        if (count_attached_devices(candidate) <= 0)
+            continue;
+        snprintf(paths[count], PATH_MAX, "%s", candidate);
+        count++;
+    }
+    closedir(directory);
+    return count;
+}
+
+static bool find_block_device(const char *slot_path, char *device, size_t size)
+{
+    char block_path[PATH_MAX + NAME_MAX + 32];
+    DIR *directory;
+    struct dirent *entry;
+
+    if (!append_path(block_path, sizeof(block_path), slot_path,
+                     "/device/block"))
+        return false;
+    directory = opendir(block_path);
+    if (!directory)
+        return false;
+
+    while ((entry = readdir(directory)) != NULL) {
+        if (entry->d_name[0] == '.')
+            continue;
+        if (strlen(entry->d_name) >= size)
+            continue;
+        memcpy(device, entry->d_name, strlen(entry->d_name) + 1);
+        closedir(directory);
+        return true;
+    }
+    closedir(directory);
+    return false;
+}
+
+static void read_sysfs_identity(struct slot *slot)
+{
+    char path[PATH_MAX];
+    char value[FIELD_LEN];
+    const char *wwn;
+
+    snprintf(path, sizeof(path), "/sys/class/block/%.200s/device/model",
+             slot->device);
+    if (!slot->model[0] && read_text_file(path, value, sizeof(value)))
+        snprintf(slot->model, sizeof(slot->model), "%s", value);
+    snprintf(path, sizeof(path), "/sys/class/block/%.200s/device/wwid",
+             slot->device);
+    if (read_text_file(path, value, sizeof(value))) {
+        wwn = strrchr(value, '.');
+        wwn = wwn ? wwn + 1 : value;
+        if (!slot->wwn[0])
+            snprintf(slot->wwn, sizeof(slot->wwn), "%s", wwn);
+        if (!slot->serial[0])
+            snprintf(slot->serial, sizeof(slot->serial), "%s", wwn);
+    }
+    snprintf(path, sizeof(path), "/sys/class/block/%.200s/size", slot->device);
+    if (!slot->capacity[0] && read_text_file(path, value, sizeof(value))) {
+        unsigned long long sectors = strtoull(value, NULL, 10);
+
+        snprintf(slot->capacity, sizeof(slot->capacity), "%.2f TB",
+                 (double)sectors * 512.0 / 1000000000000.0);
+    }
+    const struct {
+        const char *name;
+        long *destination;
+    } geometry[] = {
+        {"logical_block_size", &slot->logical_block_size},
+        {"physical_block_size", &slot->physical_block_size},
+        {"rotational", &slot->rotational}
+    };
+    for (size_t i = 0; i < sizeof(geometry) / sizeof(geometry[0]); i++) {
+        snprintf(path, sizeof(path), "/sys/class/block/%.200s/queue/%s",
+                 slot->device, geometry[i].name);
+        if (read_text_file(path, value, sizeof(value)))
+            *geometry[i].destination = strtol(value, NULL, 10);
+    }
+    snprintf(path, sizeof(path),
+             "/sys/class/block/%.200s/queue/discard_max_bytes", slot->device);
+    if (read_text_file(path, value, sizeof(value)) &&
+        strtoull(value, NULL, 10) > 0)
+        snprintf(slot->provisioning, sizeof(slot->provisioning),
+                 "discard/thin capable");
+    else
+        snprintf(slot->provisioning, sizeof(slot->provisioning),
+                 "fully provisioned");
+    if (slot->rotational == 0 && slot->rpm < 0)
+        slot->rpm = 0;
+}
+
+static uint64_t smart_raw_value(const uint8_t raw[6])
+{
+    uint64_t value = 0;
+
+    for (int i = 5; i >= 0; i--)
+        value = (value << 8) | raw[i];
+    return value;
+}
+
+static void parse_smart_attribute(SkDisk *disk,
+                                  const SkSmartAttributeParsedData *attribute,
+                                  void *userdata)
+{
+    struct slot *slot = userdata;
+    uint64_t raw = smart_raw_value(attribute->raw);
+
+    (void)disk;
+    switch (attribute->id) {
+    case 5:
+        slot->reallocated = (long)raw;
+        break;
+    case 9:
+        slot->power_on_hours = (long)raw;
+        break;
+    case 12:
+        slot->power_cycles = (long)raw;
+        break;
+    case 194:
+        if (attribute->pretty_unit == SK_SMART_ATTRIBUTE_UNIT_MKELVIN)
+            slot->temperature =
+                (long)((attribute->pretty_value - 273150) / 1000);
+        else
+            slot->temperature = (long)(raw & 0xff);
+        break;
+    case 193:
+        slot->load_cycles = (long)raw;
+        break;
+    case 197:
+        slot->pending = (long)raw;
+        break;
+    case 198:
+        slot->uncorrectable = (long)raw;
+        break;
+    case 199:
+        slot->crc_errors = (long)raw;
+        break;
+    case 241:
+        slot->blocks_written = raw;
+        break;
+    case 242:
+        slot->blocks_read = raw;
+        break;
+    default:
+        break;
+    }
+}
+
+static bool scsi_execute(int descriptor, unsigned char *command,
+                         unsigned command_length, void *data,
+                         unsigned data_length, int direction)
+{
+    unsigned char sense[64] = {0};
+    sg_io_hdr_t request;
+
+    memset(&request, 0, sizeof(request));
+    request.interface_id = 'S';
+    request.dxfer_direction = direction;
+    request.cmd_len = command_length;
+    request.mx_sb_len = sizeof(sense);
+    request.dxfer_len = data_length;
+    request.dxferp = data;
+    request.cmdp = command;
+    request.sbp = sense;
+    request.timeout = 10000;
+    if (ioctl(descriptor, SG_IO, &request) != 0)
+        return false;
+    if ((request.info & SG_INFO_OK_MASK) == SG_INFO_OK)
+        return true;
+
+    unsigned sense_format = sense[0] & 0x7f;
+    unsigned sense_key = (sense_format == 0x72 || sense_format == 0x73) ?
+                             (sense[1] & 0x0f) :
+                             (sense[2] & 0x0f);
+    return sense_key == 0x01;
+}
+
+static bool scsi_log_sense(int descriptor, unsigned page,
+                           unsigned char *data, size_t size)
+{
+    unsigned char command[10] = {
+        0x4d, 0x00, (unsigned char)(0x40 | (page & 0x3f)), 0x00, 0x00,
+        0x00, 0x00, (unsigned char)(size >> 8), (unsigned char)size, 0x00
+    };
+
+    memset(data, 0, size);
+    return scsi_execute(descriptor, command, sizeof(command), data,
+                        (unsigned)size, SG_DXFER_FROM_DEV) &&
+           (data[0] & 0x3f) == page;
+}
+
+static bool ses_receive_page(int descriptor, unsigned page,
+                             unsigned char *data, size_t size)
+{
+    unsigned char command[6] = {
+        0x1c, 0x01, (unsigned char)page,
+        (unsigned char)(size >> 8), (unsigned char)size, 0
+    };
+
+    memset(data, 0, size);
+    return scsi_execute(descriptor, command, sizeof(command), data,
+                        (unsigned)size, SG_DXFER_FROM_DEV) &&
+           data[0] == page;
+}
+
+static void copy_inquiry_field(char *destination, size_t destination_size,
+                               const unsigned char *source, size_t length)
+{
+    if (length >= destination_size)
+        length = destination_size - 1;
+    memcpy(destination, source, length);
+    destination[length] = '\0';
+    trim(destination);
+}
+
+static bool ses_status_is_fault(unsigned status)
+{
+    return status == 2 || status == 3 || status == 4;
+}
+
+static void read_enclosure_health(const char *enclosure_path)
+{
+    char generic_path[PATH_MAX];
+    char device_path[PATH_MAX];
+    char resolved[PATH_MAX];
+    DIR *directory;
+    struct dirent *entry;
+    int descriptor = -1;
+    unsigned char configuration[4096];
+    unsigned char status[4096];
+
+    memset(&enclosure_health, 0, sizeof(enclosure_health));
+    if (!append_path(generic_path, sizeof(generic_path), enclosure_path,
+                     "/device/scsi_generic"))
+        return;
+    directory = opendir(generic_path);
+    if (directory) {
+        while ((entry = readdir(directory)) != NULL) {
+            if (entry->d_name[0] == '.')
+                continue;
+            snprintf(device_path, sizeof(device_path), "/dev/%.240s",
+                     entry->d_name);
+            descriptor = open(device_path, O_RDONLY | O_NONBLOCK);
+            break;
+        }
+        closedir(directory);
+    }
+    if (descriptor < 0)
+        return;
+
+    unsigned char inquiry_command[6] = {0x12, 0, 0, 0, 96, 0};
+    unsigned char inquiry[96] = {0};
+    if (scsi_execute(descriptor, inquiry_command, sizeof(inquiry_command),
+                     inquiry, sizeof(inquiry), SG_DXFER_FROM_DEV)) {
+        copy_inquiry_field(enclosure_health.vendor,
+                           sizeof(enclosure_health.vendor), inquiry + 8, 8);
+        copy_inquiry_field(enclosure_health.product,
+                           sizeof(enclosure_health.product), inquiry + 16, 16);
+        copy_inquiry_field(enclosure_health.firmware,
+                           sizeof(enclosure_health.firmware), inquiry + 32, 4);
+    }
+
+    if (ses_receive_page(descriptor, 0x01, configuration,
+                         sizeof(configuration)) &&
+        ses_receive_page(descriptor, 0x02, status, sizeof(status))) {
+        struct type_header {
+            unsigned type;
+            unsigned count;
+        } headers[64];
+        size_t configuration_length =
+            (((size_t)configuration[2] << 8) | configuration[3]) + 4;
+        size_t offset = 8;
+        unsigned header_count = 0;
+        unsigned descriptor_count = configuration[1] + 1;
+
+        if (configuration_length > sizeof(configuration))
+            configuration_length = sizeof(configuration);
+        for (unsigned i = 0;
+             i < descriptor_count && offset + 4 <= configuration_length;
+             i++) {
+            header_count += configuration[offset + 2];
+            offset += 4 + configuration[offset + 3];
+        }
+        if (header_count > sizeof(headers) / sizeof(headers[0]))
+            header_count = sizeof(headers) / sizeof(headers[0]);
+        for (unsigned i = 0;
+             i < header_count && offset + 4 <= configuration_length; i++) {
+            headers[i].type = configuration[offset];
+            headers[i].count = configuration[offset + 1];
+            offset += 4;
+        }
+
+        size_t status_offset = 8;
+        size_t status_length =
+            (((size_t)status[2] << 8) | status[3]) + 4;
+        if (status_length > sizeof(status))
+            status_length = sizeof(status);
+        for (unsigned i = 0; i < header_count; i++) {
+            status_offset += 4;
+            for (unsigned element = 0;
+                 element < headers[i].count &&
+                 status_offset + 4 <= status_length;
+                 element++, status_offset += 4) {
+                unsigned code = status[status_offset] & 0x0f;
+
+                if (ses_status_is_fault(code))
+                    enclosure_health.fault_count++;
+                if (code == 5)
+                    continue;
+                switch (headers[i].type) {
+                case 0x02: {
+                    enclosure_health.psu_total++;
+                    if (code == 1)
+                        enclosure_health.psu_ok++;
+                    break;
+                }
+                case 0x03: {
+                    int rpm = (((status[status_offset + 1] & 0x07) << 8) |
+                               status[status_offset + 2]) * 10;
+                    enclosure_health.fan_total++;
+                    if (code == 1)
+                        enclosure_health.fan_ok++;
+                    if (rpm > 0 &&
+                        (!enclosure_health.fan_min_rpm ||
+                         rpm < enclosure_health.fan_min_rpm))
+                        enclosure_health.fan_min_rpm = rpm;
+                    if (rpm > enclosure_health.fan_max_rpm)
+                        enclosure_health.fan_max_rpm = rpm;
+                    break;
+                }
+                case 0x04: {
+                    int temperature = (int)status[status_offset + 2] - 20;
+                    enclosure_health.temperature_total++;
+                    if (code == 1)
+                        enclosure_health.temperature_ok++;
+                    if (temperature > enclosure_health.temperature_max)
+                        enclosure_health.temperature_max = temperature;
+                    break;
+                }
+                case 0x12:
+                    enclosure_health.voltage_total++;
+                    if (code == 1)
+                        enclosure_health.voltage_ok++;
+                    if (code == 1) {
+                        int value = ((int)status[status_offset + 2] << 8) |
+                                    status[status_offset + 3];
+                        if (!enclosure_health.voltage_min_centivolts ||
+                            value <
+                                enclosure_health.voltage_min_centivolts)
+                            enclosure_health.voltage_min_centivolts = value;
+                        if (value >
+                            enclosure_health.voltage_max_centivolts)
+                            enclosure_health.voltage_max_centivolts = value;
+                    }
+                    break;
+                case 0x13:
+                    enclosure_health.current_total++;
+                    if (code == 1)
+                        enclosure_health.current_ok++;
+                    if (code == 1) {
+                        int value = ((int)status[status_offset + 2] << 8) |
+                                    status[status_offset + 3];
+                        if (!enclosure_health.current_min_centiamps ||
+                            value < enclosure_health.current_min_centiamps)
+                            enclosure_health.current_min_centiamps = value;
+                        if (value > enclosure_health.current_max_centiamps)
+                            enclosure_health.current_max_centiamps = value;
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+    close(descriptor);
+
+    if (append_path(device_path, sizeof(device_path), enclosure_path,
+                    "/device") &&
+        realpath(device_path, resolved)) {
+        char *host = strstr(resolved, "/host");
+        if (host) {
+            char base[PATH_MAX];
+            char value[FIELD_LEN];
+            int host_number = atoi(host + 5);
+
+            snprintf(base, sizeof(base), "/sys/class/scsi_host/host%d",
+                     host_number);
+            if (append_path(device_path, sizeof(device_path), base,
+                            "/board_name") &&
+                read_text_file(device_path, value, sizeof(value)))
+                snprintf(enclosure_health.hba_model,
+                         sizeof(enclosure_health.hba_model), "%s", value);
+            if (append_path(device_path, sizeof(device_path), base,
+                            "/version_fw") &&
+                read_text_file(device_path, value, sizeof(value)))
+                snprintf(enclosure_health.hba_firmware,
+                         sizeof(enclosure_health.hba_firmware), "%s", value);
+            if (append_path(device_path, sizeof(device_path), base,
+                            "/version_bios") &&
+                read_text_file(device_path, value, sizeof(value)))
+                snprintf(enclosure_health.hba_bios,
+                         sizeof(enclosure_health.hba_bios), "%s", value);
+        }
+    }
+}
+
+static uint64_t scsi_parameter_value(const unsigned char *data, size_t size,
+                                     unsigned wanted_parameter)
+{
+    size_t page_length;
+    size_t offset = 4;
+    size_t end;
+
+    if (size < 4)
+        return UINT64_MAX;
+    page_length = ((size_t)data[2] << 8) | data[3];
+    end = page_length + 4;
+    if (end > size)
+        end = size;
+    while (offset + 4 <= end) {
+        unsigned parameter =
+            ((unsigned)data[offset] << 8) | data[offset + 1];
+        size_t length = data[offset + 3];
+        uint64_t value = 0;
+
+        if (offset + 4 + length > end)
+            break;
+        if (parameter == wanted_parameter && length <= 8) {
+            for (size_t i = 0; i < length; i++)
+                value = (value << 8) | data[offset + 4 + i];
+            return value;
+        }
+        offset += 4 + length;
+    }
+    return UINT64_MAX;
+}
+
+static uint64_t read_be64(const unsigned char *data)
+{
+    uint64_t value = 0;
+
+    for (int i = 0; i < 8; i++)
+        value = (value << 8) | data[i];
+    return value;
+}
+
+static bool read_scsi_health(struct slot *slot, const char *device_path)
+{
+    unsigned char data[512];
+    int descriptor = open(device_path, O_RDONLY | O_NONBLOCK);
+    bool found = false;
+
+    if (descriptor < 0)
+        return false;
+    snprintf(slot->interface, sizeof(slot->interface), "SAS");
+
+    unsigned char standard_inquiry[6] = {0x12, 0, 0, 0, 96, 0};
+    memset(data, 0, sizeof(data));
+    if (scsi_execute(descriptor, standard_inquiry, sizeof(standard_inquiry),
+                     data, 96, SG_DXFER_FROM_DEV)) {
+        char product[17];
+
+        memcpy(product, data + 16, 16);
+        product[16] = '\0';
+        trim(product);
+        if (!slot->model[0])
+            snprintf(slot->model, sizeof(slot->model), "%s", product);
+        memcpy(slot->firmware, data + 32, 4);
+        slot->firmware[4] = '\0';
+        trim(slot->firmware);
+    }
+
+    unsigned char characteristics_inquiry[6] = {
+        0x12, 0x01, 0xb1, 0x00, 0x40, 0x00
+    };
+    memset(data, 0, sizeof(data));
+    if (scsi_execute(descriptor, characteristics_inquiry,
+                     sizeof(characteristics_inquiry), data, 0x40,
+                     SG_DXFER_FROM_DEV) &&
+        data[1] == 0xb1) {
+        unsigned rotation = ((unsigned)data[4] << 8) | data[5];
+        unsigned form = data[7] & 0x0f;
+        static const char *forms[] = {
+            "unknown", "5.25 inch", "3.5 inch", "2.5 inch",
+            "1.8 inch", "<1.8 inch"
+        };
+
+        if (rotation > 1 && rotation != 0xffff)
+            slot->rpm = rotation;
+        else if (rotation == 1)
+            slot->rpm = 0;
+        if (form < sizeof(forms) / sizeof(forms[0]))
+            snprintf(slot->form_factor, sizeof(slot->form_factor), "%s",
+                     forms[form]);
+    }
+
+    unsigned char inquiry[6] = {0x12, 0x01, 0x80, 0x00, 0xfc, 0x00};
+    memset(data, 0, sizeof(data));
+    if (scsi_execute(descriptor, inquiry, sizeof(inquiry), data, 0xfc,
+                     SG_DXFER_FROM_DEV) &&
+        data[1] == 0x80) {
+        size_t serial_length = ((size_t)data[2] << 8) | data[3];
+
+        if (serial_length >= sizeof(slot->serial))
+            serial_length = sizeof(slot->serial) - 1;
+        memcpy(slot->serial, data + 4, serial_length);
+        slot->serial[serial_length] = '\0';
+        trim(slot->serial);
+    }
+
+    if (scsi_log_sense(descriptor, 0x2f, data, sizeof(data))) {
+        size_t page_length = ((size_t)data[2] << 8) | data[3];
+        size_t offset = 4;
+        size_t end = page_length + 4;
+
+        if (end > sizeof(data))
+            end = sizeof(data);
+        while (offset + 4 <= end) {
+            unsigned parameter =
+                ((unsigned)data[offset] << 8) | data[offset + 1];
+            size_t length = data[offset + 3];
+
+            if (offset + 4 + length > end)
+                break;
+            if (parameter == 0 && length >= 2) {
+                snprintf(slot->smart_health, sizeof(slot->smart_health), "%s",
+                         data[offset + 4] == 0 ? "PASSED" : "FAILED");
+                if (length >= 3 && data[offset + 6] != 0xff)
+                    slot->temperature = data[offset + 6];
+                if (length >= 4 && data[offset + 7] != 0xff)
+                    slot->temperature_trip = data[offset + 7];
+                found = true;
+                break;
+            }
+            offset += 4 + length;
+        }
+    }
+
+    if (scsi_log_sense(descriptor, 0x15, data, sizeof(data))) {
+        uint64_t minutes = UINT64_MAX;
+
+        if (data[4] == 0 && data[5] == 0 && data[7] >= 4)
+            minutes = ((uint64_t)data[8] << 24) |
+                      ((uint64_t)data[9] << 16) |
+                      ((uint64_t)data[10] << 8) | data[11];
+
+        if (minutes != UINT64_MAX)
+            slot->power_on_hours = (long)(minutes / 60);
+    }
+    if (scsi_log_sense(descriptor, 0x0e, data, sizeof(data))) {
+        uint64_t cycles = scsi_parameter_value(data, sizeof(data), 4);
+
+        if (cycles != UINT64_MAX)
+            slot->power_cycles = (long)cycles;
+    }
+
+    long *uncorrected[] = {
+        &slot->sas_write_uncorrected,
+        &slot->sas_read_uncorrected,
+        &slot->sas_verify_uncorrected
+    };
+    const unsigned pages[] = {0x02, 0x03, 0x05};
+    for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
+        if (scsi_log_sense(descriptor, pages[i], data, sizeof(data))) {
+            uint64_t errors = scsi_parameter_value(data, sizeof(data), 6);
+
+            if (errors != UINT64_MAX)
+                *uncorrected[i] = (long)errors;
+        }
+    }
+    if (slot->sas_write_uncorrected >= 0 &&
+        slot->sas_read_uncorrected >= 0 &&
+        slot->sas_verify_uncorrected >= 0)
+        slot->uncorrectable = slot->sas_write_uncorrected +
+                              slot->sas_read_uncorrected +
+                              slot->sas_verify_uncorrected;
+
+    if (scsi_log_sense(descriptor, 0x06, data, sizeof(data))) {
+        uint64_t errors = scsi_parameter_value(data, sizeof(data), 0);
+
+        if (errors != UINT64_MAX)
+            slot->sas_non_medium_errors = (long)errors;
+    }
+
+    if (scsi_log_sense(descriptor, 0x10, data, sizeof(data))) {
+        bool has_test = false;
+
+        for (int i = 8; i < 24; i++) {
+            if (data[i]) {
+                has_test = true;
+                break;
+            }
+        }
+        if (has_test) {
+            unsigned status = data[8] & 0x0f;
+            unsigned hours = ((unsigned)data[10] << 8) | data[11];
+
+            snprintf(slot->self_test_history,
+                     sizeof(slot->self_test_history),
+                     "Last result code 0x%x at %u power-on hours",
+                     status, hours);
+        } else {
+            snprintf(slot->self_test_history,
+                     sizeof(slot->self_test_history),
+                     "No self-tests logged");
+        }
+    }
+
+    if (scsi_log_sense(descriptor, 0x18, data, sizeof(data)) &&
+        data[7] >= 48) {
+        unsigned rate = data[17] & 0x0f;
+        static const long rates[] = {
+            [8] = 1500, [9] = 3000, [10] = 6000,
+            [11] = 12000, [12] = 22500
+        };
+
+        if (rate < sizeof(rates) / sizeof(rates[0]))
+            slot->sas_link_rate_mbps = rates[rate];
+        slot->sas_invalid_dwords =
+            (long)(((uint32_t)data[40] << 24) |
+                   ((uint32_t)data[41] << 16) |
+                   ((uint32_t)data[42] << 8) | data[43]);
+        slot->sas_disparity_errors =
+            (long)(((uint32_t)data[44] << 24) |
+                   ((uint32_t)data[45] << 16) |
+                   ((uint32_t)data[46] << 8) | data[47]);
+        slot->sas_loss_sync =
+            (long)(((uint32_t)data[48] << 24) |
+                   ((uint32_t)data[49] << 16) |
+                   ((uint32_t)data[50] << 8) | data[51]);
+        slot->sas_phy_resets =
+            (long)(((uint32_t)data[52] << 24) |
+                   ((uint32_t)data[53] << 16) |
+                   ((uint32_t)data[54] << 8) | data[55]);
+    }
+
+    if (scsi_log_sense(descriptor, 0x19, data, sizeof(data)) &&
+        data[7] >= 40) {
+        slot->read_commands = read_be64(data + 8);
+        slot->write_commands = read_be64(data + 16);
+        slot->blocks_written = read_be64(data + 24);
+        slot->blocks_read = read_be64(data + 32);
+    }
+
+    unsigned char defects_command[12] = {
+        0xb7, 0, 0x08, 0, 0, 0, 0, 0, 0, 8, 0, 0
+    };
+    unsigned char defects[8] = {0};
+    if (scsi_execute(descriptor, defects_command, sizeof(defects_command),
+                     defects, sizeof(defects), SG_DXFER_FROM_DEV)) {
+        uint32_t defect_bytes =
+            ((uint32_t)defects[4] << 24) | ((uint32_t)defects[5] << 16) |
+            ((uint32_t)defects[6] << 8) | defects[7];
+        unsigned descriptor_size = (defects[1] & 0x07) == 0 ? 4 : 8;
+
+        slot->sas_grown_defects = defect_bytes / descriptor_size;
+        slot->reallocated = slot->sas_grown_defects;
+    }
+    close(descriptor);
+    return found;
+}
+
+static void read_ata_characteristics(struct slot *slot,
+                                     const char *device_path)
+{
+    unsigned char command[16] = {
+        0x85, 0x08, 0x0e, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0xec, 0
+    };
+    unsigned char identify[512] = {0};
+    int descriptor = open(device_path, O_RDONLY | O_NONBLOCK);
+
+    if (descriptor < 0)
+        return;
+    if (scsi_execute(descriptor, command, sizeof(command), identify,
+                     sizeof(identify), SG_DXFER_FROM_DEV)) {
+        unsigned rotation = identify[434] | ((unsigned)identify[435] << 8);
+        unsigned form = identify[336] & 0x0f;
+        static const char *forms[] = {
+            "unknown", "5.25 inch", "3.5 inch", "2.5 inch",
+            "1.8 inch", "<1.8 inch"
+        };
+
+        if (rotation > 1 && rotation != 0xffff)
+            slot->rpm = rotation;
+        else if (rotation == 1)
+            slot->rpm = 0;
+        if (form < sizeof(forms) / sizeof(forms[0]))
+            snprintf(slot->form_factor, sizeof(slot->form_factor), "%s",
+                     forms[form]);
+    }
+
+    unsigned char log_command[16] = {
+        0x85, 0x08, 0x0e, 0, 0xd5, 0, 1, 0, 0x06,
+        0, 0x4f, 0, 0xc2, 0, 0xb0, 0
+    };
+    unsigned char self_test_log[512] = {0};
+    if (scsi_execute(descriptor, log_command, sizeof(log_command),
+                     self_test_log, sizeof(self_test_log),
+                     SG_DXFER_FROM_DEV)) {
+        const unsigned char *entry = self_test_log + 2;
+
+        if (entry[0] == 0) {
+            snprintf(slot->self_test_history,
+                     sizeof(slot->self_test_history),
+                     "No self-tests logged");
+        } else {
+            unsigned result = entry[1] >> 4;
+            unsigned remaining = (entry[1] & 0x0f) * 10;
+            unsigned hours = entry[2] | ((unsigned)entry[3] << 8);
+            uint32_t failing_lba =
+                entry[5] | ((uint32_t)entry[6] << 8) |
+                ((uint32_t)entry[7] << 16) |
+                ((uint32_t)entry[8] << 24);
+            static const char *results[] = {
+                "completed without error", "aborted by host",
+                "interrupted", "fatal/unknown failure",
+                "electrical failure", "servo failure",
+                "read failure", "read failure",
+                "handling damage"
+            };
+            const char *result_text =
+                result < sizeof(results) / sizeof(results[0]) ?
+                    results[result] : "vendor-specific result";
+
+            snprintf(slot->self_test_history,
+                     sizeof(slot->self_test_history),
+                     "Extended/short test %s, %u%% remaining, at %u hours%s",
+                     result_text, remaining, hours,
+                     failing_lba ? ", failing LBA recorded" : "");
+            if (failing_lba) {
+                size_t used = strlen(slot->self_test_history);
+                snprintf(slot->self_test_history + used,
+                         sizeof(slot->self_test_history) - used,
+                         " (%" PRIu32 ")", failing_lba);
+            }
+        }
+    }
+    close(descriptor);
+}
+
+static void read_smart(struct slot *slot)
+{
+    SkDisk *disk = NULL;
+    SkBool available = FALSE;
+    SkBool healthy = FALSE;
+    const SkIdentifyParsedData *identity;
+    const SkSmartParsedData *smart;
+    uint64_t value;
+    char device_path[PATH_MAX];
+
+    snprintf(device_path, sizeof(device_path), "/dev/%s", slot->device);
+    if (sk_disk_open(device_path, &disk) < 0) {
+        if (!read_scsi_health(slot, device_path))
+            snprintf(slot->smart_health, sizeof(slot->smart_health),
+                     geteuid() == 0 ? "unavailable" : "run as root");
+        return;
+    }
+    if (sk_disk_identify_is_available(disk, &available) >= 0 && available &&
+        sk_disk_identify_parse(disk, &identity) >= 0) {
+        snprintf(slot->model, sizeof(slot->model), "%s", identity->model);
+        snprintf(slot->serial, sizeof(slot->serial), "%s", identity->serial);
+        snprintf(slot->firmware, sizeof(slot->firmware), "%s",
+                 identity->firmware);
+        trim(slot->model);
+        trim(slot->serial);
+    }
+    if (sk_disk_get_size(disk, &value) >= 0)
+        snprintf(slot->capacity, sizeof(slot->capacity), "%.2f TB",
+                 (double)value / 1000000000000.0);
+    if (sk_disk_smart_is_available(disk, &available) < 0 || !available ||
+        sk_disk_smart_read_data(disk) < 0) {
+        sk_disk_free(disk);
+        if (!read_scsi_health(slot, device_path))
+            snprintf(slot->smart_health, sizeof(slot->smart_health),
+                     "unavailable");
+        return;
+    }
+    snprintf(slot->interface, sizeof(slot->interface), "SATA/ATA");
+    read_ata_characteristics(slot, device_path);
+    if (sk_disk_smart_status(disk, &healthy) >= 0)
+        snprintf(slot->smart_health, sizeof(slot->smart_health), "%s",
+                 healthy ? "PASSED" : "FAILED");
+    sk_disk_smart_parse_attributes(disk, parse_smart_attribute, slot);
+    if (sk_disk_smart_parse(disk, &smart) >= 0) {
+        snprintf(slot->smart_test, sizeof(slot->smart_test), "%s",
+                 sk_smart_self_test_execution_status_to_string(
+                     smart->self_test_execution_status));
+        if (smart->self_test_execution_status ==
+            SK_SMART_SELF_TEST_EXECUTION_STATUS_INPROGRESS) {
+            size_t used = strlen(slot->smart_test);
+            snprintf(slot->smart_test + used, sizeof(slot->smart_test) - used,
+                     " (%u%% remaining)",
+                     smart->self_test_execution_percent_remaining);
+        }
+    }
+    sk_disk_free(disk);
+}
+
+static void determine_severity(struct slot *slot)
+{
+    if (!slot->device[0]) {
+        slot->severity = SEV_EMPTY;
+        return;
+    }
+    if (strcasecmp(slot->enclosure_status, "OK") != 0) {
+        slot->severity = SEV_CRIT;
+        return;
+    }
+    if (strstr(slot->smart_health, "FAILED") ||
+        strstr(slot->smart_health, "BAD") ||
+        slot->pending >= limits.crit_pending ||
+        slot->temperature >= limits.crit_temperature ||
+        (slot->zfs_state[0] && strcasecmp(slot->zfs_state, "ONLINE"))) {
+        slot->severity = SEV_CRIT;
+        return;
+    }
+    if (slot->reallocated >= limits.warn_reallocated ||
+        slot->uncorrectable >= limits.warn_uncorrectable ||
+        slot->temperature >= limits.warn_temperature ||
+        slot->zfs_read > 0 || slot->zfs_write > 0 ||
+        slot->zfs_checksum > 0) {
+        slot->severity = SEV_WARN;
+        return;
+    }
+    if (!strcmp(slot->smart_health, "PASSED") ||
+        !strcmp(slot->smart_health, "OK")) {
+        slot->severity = SEV_OK;
+        return;
+    }
+    slot->severity = SEV_UNKNOWN;
+}
+
+static int compare_slots(const void *left, const void *right)
+{
+    const struct slot *a = left;
+    const struct slot *b = right;
+
+    return a->ses_slot - b->ses_slot;
+}
+
+static void mark_firmware_mismatches(struct slot *slots, int count)
+{
+    for (int i = 0; i < count; i++) {
+        const char *majority = NULL;
+        int majority_count = 0;
+
+        if (!slots[i].model[0] || !slots[i].firmware[0])
+            continue;
+        for (int j = 0; j < count; j++) {
+            int candidate_count = 0;
+
+            if (strcmp(slots[i].model, slots[j].model) ||
+                !slots[j].firmware[0])
+                continue;
+            for (int k = 0; k < count; k++) {
+                if (!strcmp(slots[i].model, slots[k].model) &&
+                    !strcmp(slots[j].firmware, slots[k].firmware))
+                    candidate_count++;
+            }
+            if (candidate_count > majority_count) {
+                majority = slots[j].firmware;
+                majority_count = candidate_count;
+            }
+        }
+        slots[i].firmware_mismatch =
+            majority && strcmp(slots[i].firmware, majority);
+    }
+}
+
+static void correlate_zfs(struct slot *slots, int count);
+
+static int scan_enclosure(const char *enclosure_path, struct slot *slots,
+                          size_t capacity)
+{
+    DIR *directory = opendir(enclosure_path);
+    struct dirent *entry;
+    int count = 0;
+
+    if (!directory)
+        return -1;
+    while ((entry = readdir(directory)) != NULL && count < (int)capacity) {
+        struct slot *slot;
+        char slot_path[PATH_MAX + NAME_MAX + 2];
+        char path[PATH_MAX + NAME_MAX + 16];
+        char number[32];
+
+        if (!is_number(entry->d_name))
+            continue;
+        slot = &slots[count];
+        memset(slot, 0, sizeof(*slot));
+        slot->reallocated = -1;
+        slot->pending = -1;
+        slot->uncorrectable = -1;
+        slot->temperature = -1;
+        slot->power_on_hours = -1;
+        slot->power_cycles = -1;
+        slot->crc_errors = -1;
+        slot->sas_read_uncorrected = -1;
+        slot->sas_write_uncorrected = -1;
+        slot->sas_verify_uncorrected = -1;
+        slot->sas_non_medium_errors = -1;
+        slot->sas_grown_defects = -1;
+        slot->logical_block_size = -1;
+        slot->physical_block_size = -1;
+        slot->rotational = -1;
+        slot->rpm = -1;
+        slot->load_cycles = -1;
+        slot->blocks_read = UINT64_MAX;
+        slot->blocks_written = UINT64_MAX;
+        slot->read_commands = UINT64_MAX;
+        slot->write_commands = UINT64_MAX;
+        slot->temperature_trip = -1;
+        slot->sas_link_rate_mbps = -1;
+        slot->sas_invalid_dwords = -1;
+        slot->sas_disparity_errors = -1;
+        slot->sas_loss_sync = -1;
+        slot->sas_phy_resets = -1;
+        slot->zfs_read = -1;
+        slot->zfs_write = -1;
+        slot->zfs_checksum = -1;
+        slot->locate = -1;
+
+        if (!build_path(slot_path, sizeof(slot_path), enclosure_path,
+                        entry->d_name, ""))
+            continue;
+        if (!append_path(path, sizeof(path), slot_path, "/slot"))
+            continue;
+        if (!read_text_file(path, number, sizeof(number)))
+            continue;
+        slot->ses_slot = atoi(number);
+
+        if (!append_path(path, sizeof(path), slot_path, "/status"))
+            continue;
+        if (!read_text_file(path, slot->enclosure_status,
+                            sizeof(slot->enclosure_status)))
+            snprintf(slot->enclosure_status,
+                     sizeof(slot->enclosure_status), "unknown");
+
+        if (find_block_device(slot_path, slot->device, sizeof(slot->device))) {
+            read_smart(slot);
+            read_sysfs_identity(slot);
+        }
+        if (append_path(path, sizeof(path), slot_path, "/locate")) {
+            char locate[16];
+
+            if (read_text_file(path, locate, sizeof(locate)))
+                slot->locate = atoi(locate);
+        }
+        determine_severity(slot);
+        count++;
+    }
+    closedir(directory);
+    qsort(slots, (size_t)count, sizeof(*slots), compare_slots);
+    mark_firmware_mismatches(slots, count);
+    correlate_zfs(slots, count);
+    return count;
+}
+
+struct zfs_context {
+    struct slot *slots;
+    int count;
+};
+
+static void correlate_zfs_vdev(nvlist_t *vdev, const char *pool_name,
+                               const char *top_vdev,
+                               struct zfs_context *context)
+{
+    nvlist_t **children;
+    uint_t child_count;
+    const char *path = NULL;
+    const char *devid = NULL;
+    uint64_t *statistics;
+    uint_t statistics_count;
+
+    nvlist_lookup_string(vdev, ZPOOL_CONFIG_PATH, &path);
+    nvlist_lookup_string(vdev, ZPOOL_CONFIG_DEVID, &devid);
+    if (path || devid) {
+        for (int i = 0; i < context->count; i++) {
+            char scsi_id[FIELD_LEN + 2];
+            const vdev_stat_t *stats;
+
+            if (!context->slots[i].wwn[0])
+                continue;
+            snprintf(scsi_id, sizeof(scsi_id), "3%s",
+                     context->slots[i].wwn);
+            if ((!path || !strstr(path, scsi_id)) &&
+                (!devid || !strstr(devid, scsi_id)))
+                continue;
+            snprintf(context->slots[i].zfs_pool,
+                     sizeof(context->slots[i].zfs_pool), "%s", pool_name);
+            snprintf(context->slots[i].zfs_vdev,
+                     sizeof(context->slots[i].zfs_vdev), "%s", top_vdev);
+            if (nvlist_lookup_uint64_array(
+                    vdev, ZPOOL_CONFIG_VDEV_STATS, &statistics,
+                    &statistics_count) == 0 &&
+                statistics_count * sizeof(uint64_t) >= sizeof(vdev_stat_t)) {
+                stats = (const vdev_stat_t *)statistics;
+                snprintf(context->slots[i].zfs_state,
+                         sizeof(context->slots[i].zfs_state), "%s",
+                         zpool_state_to_name((vdev_state_t)stats->vs_state,
+                                            (vdev_aux_t)stats->vs_aux));
+                context->slots[i].zfs_read = (long)stats->vs_read_errors;
+                context->slots[i].zfs_write = (long)stats->vs_write_errors;
+                context->slots[i].zfs_checksum =
+                    (long)stats->vs_checksum_errors;
+            }
+        }
+    }
+    if (nvlist_lookup_nvlist_array(vdev, ZPOOL_CONFIG_CHILDREN, &children,
+                                   &child_count) == 0) {
+        for (uint_t i = 0; i < child_count; i++)
+            correlate_zfs_vdev(children[i], pool_name, top_vdev, context);
+    }
+}
+
+static int iterate_zfs_pool(zpool_handle_t *pool_handle, void *userdata)
+{
+    struct zfs_context *context = userdata;
+    nvlist_t *configuration = zpool_get_config(pool_handle, NULL);
+    nvlist_t *root;
+    nvlist_t **children;
+    uint_t child_count;
+    const char *pool_name = zpool_get_name(pool_handle);
+
+    if (configuration &&
+        nvlist_lookup_nvlist(configuration, ZPOOL_CONFIG_VDEV_TREE,
+                             &root) == 0 &&
+        nvlist_lookup_nvlist_array(root, ZPOOL_CONFIG_CHILDREN, &children,
+                                   &child_count) == 0) {
+        for (uint_t i = 0; i < child_count; i++) {
+            char top_vdev[FIELD_LEN];
+            const char *type = NULL;
+            uint64_t id = i;
+            uint64_t parity = 0;
+
+            nvlist_lookup_string(children[i], ZPOOL_CONFIG_TYPE, &type);
+            nvlist_lookup_uint64(children[i], ZPOOL_CONFIG_ID, &id);
+            nvlist_lookup_uint64(children[i], ZPOOL_CONFIG_NPARITY, &parity);
+            if (type && !strcmp(type, "raidz") && parity > 0)
+                snprintf(top_vdev, sizeof(top_vdev), "raidz%llu-%llu",
+                         (unsigned long long)parity,
+                         (unsigned long long)id);
+            else
+                snprintf(top_vdev, sizeof(top_vdev), "%s-%llu",
+                         type ? type : "vdev", (unsigned long long)id);
+            correlate_zfs_vdev(children[i], pool_name, top_vdev, context);
+        }
+    }
+    zpool_close(pool_handle);
+    return 0;
+}
+
+static void correlate_zfs(struct slot *slots, int count)
+{
+    struct zfs_context context = {slots, count};
+    libzfs_handle_t *handle;
+
+    handle = libzfs_init();
+    if (handle) {
+        zpool_iter(handle, iterate_zfs_pool, &context);
+        libzfs_fini(handle);
+    }
+    for (int i = 0; i < count; i++)
+        determine_severity(&slots[i]);
+}
+
+static const char *severity_name(enum severity severity)
+{
+    switch (severity) {
+    case SEV_EMPTY:
+        return "EMPTY";
+    case SEV_OK:
+        return "OK";
+    case SEV_WARN:
+        return "WARN";
+    case SEV_CRIT:
+        return "CRIT";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static const char *severity_color(enum severity severity)
+{
+    if (!use_color)
+        return "";
+    switch (severity) {
+    case SEV_OK:
+        return "\033[32m";
+    case SEV_WARN:
+        return "\033[33m";
+    case SEV_CRIT:
+        return "\033[1;31m";
+    case SEV_EMPTY:
+        return "\033[2m";
+    default:
+        return "\033[36m";
+    }
+}
+
+static const char *color_reset(void)
+{
+    return use_color ? "\033[0m" : "";
+}
+
+static void card_line(const struct slot *slot, int line)
+{
+    char content[CARD_WIDTH + 1] = "";
+    char inner[64] = "";
+    unsigned int bay = (unsigned int)(slot->ses_slot + 1);
+
+    switch (line) {
+    case 0:
+        snprintf(content, sizeof(content), "+-- Bay %02u --------+", bay % 100U);
+        break;
+    case 1:
+        snprintf(inner, sizeof(inner), " %-4s %-9s",
+                 slot->device[0] ? slot->device : "-",
+                 severity_name(slot->severity));
+        snprintf(content, sizeof(content), "|%-18.18s|", inner);
+        break;
+    case 2:
+        if (!slot->device[0])
+            snprintf(inner, sizeof(inner), " empty");
+        else if (!strcmp(slot->interface, "SAS"))
+            snprintf(inner, sizeof(inner), " %ldC G%ld U%ld",
+                     slot->temperature, slot->sas_grown_defects,
+                     slot->uncorrectable);
+        else
+            snprintf(inner, sizeof(inner), " %ldC R%ld P%ld",
+                     slot->temperature, slot->reallocated, slot->pending);
+        snprintf(content, sizeof(content), "|%-18.18s|", inner);
+        break;
+    case 3:
+        snprintf(inner, sizeof(inner), " %s",
+                 slot->serial[0] ? slot->serial : slot->enclosure_status);
+        snprintf(content, sizeof(content), "|%-18.18s|", inner);
+        break;
+    default:
+        snprintf(content, sizeof(content), "+------------------+");
+        break;
+    }
+    printf("%s%-*s%s", severity_color(slot->severity), CARD_WIDTH, content,
+           color_reset());
+}
+
+static int terminal_columns(void)
+{
+    struct winsize size;
+
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col > 0)
+        return size.ws_col;
+    return 80;
+}
+
+static void render_list(const struct slot *slots, int count)
+{
+    printf("%-4s %-5s %-8s %-12s %6s %6s %6s %5s %s\n",
+           "BAY", "DEV", "STATUS", "SERIAL", "REALLOC", "PEND", "UNCORR",
+           "TEMP", "MODEL");
+    for (int i = 0; i < count; i++) {
+        const struct slot *slot = &slots[i];
+
+        printf("%s%-4d %-5s %-8s %-12.12s %6ld %6ld %6ld %4ldC %s%s\n",
+               severity_color(slot->severity), slot->ses_slot + 1,
+               slot->device[0] ? slot->device : "-",
+               severity_name(slot->severity), slot->serial,
+               slot->reallocated, slot->pending, slot->uncorrectable,
+               slot->temperature, slot->model, color_reset());
+    }
+}
+
+static int compare_display_slots(const void *left, const void *right)
+{
+    const struct slot *a = left;
+    const struct slot *b = right;
+
+    if (sort_mode == 1 && a->severity != b->severity) {
+        static const int rank[] = {
+            [SEV_EMPTY] = 0,
+            [SEV_OK] = 1,
+            [SEV_UNKNOWN] = 2,
+            [SEV_WARN] = 3,
+            [SEV_CRIT] = 4
+        };
+        return rank[b->severity] - rank[a->severity];
+    }
+    if (sort_mode == 2 && a->temperature != b->temperature)
+        return a->temperature < b->temperature ? 1 : -1;
+    return a->ses_slot - b->ses_slot;
+}
+
+static void render_filtered_list(const struct slot *slots, int count)
+{
+    struct slot visible[MAX_SLOTS];
+    int visible_count = 0;
+
+    for (int i = 0; i < count; i++) {
+        if (filter_problems &&
+            slots[i].severity != SEV_WARN && slots[i].severity != SEV_CRIT)
+            continue;
+        visible[visible_count++] = slots[i];
+    }
+    qsort(visible, (size_t)visible_count, sizeof(*visible),
+          compare_display_slots);
+    render_list(visible, visible_count);
+}
+
+static void render_grid(const struct slot *slots, int count, int columns)
+{
+    int rows = (count + columns - 1) / columns;
+
+    for (int row = 0; row < rows; row++) {
+        for (int line = 0; line < 5; line++) {
+            for (int column = 0; column < columns; column++) {
+                int index = row * columns + column;
+
+                if (index < count)
+                    card_line(&slots[index], line);
+                if (index < count - 1 && column != columns - 1)
+                    putchar(' ');
+            }
+            putchar('\n');
+        }
+    }
+}
+
+static void render_alerts(const struct slot *slots, int count)
+{
+    bool found = false;
+
+    printf("\nAlerts:\n");
+    for (int i = 0; i < count; i++) {
+        const struct slot *slot = &slots[i];
+
+        if (slot->severity != SEV_WARN && slot->severity != SEV_CRIT)
+            continue;
+        found = true;
+        printf("  %sBay %d / %s / %s: SMART=%s, realloc=%ld, "
+               "pending=%ld, uncorrectable=%ld, enclosure=%s%s\n",
+               severity_color(slot->severity), slot->ses_slot + 1,
+               slot->device, slot->serial, slot->smart_health,
+               slot->reallocated, slot->pending, slot->uncorrectable,
+               slot->enclosure_status, color_reset());
+    }
+    for (int i = 0; i < count; i++) {
+        if (!slots[i].firmware_mismatch)
+            continue;
+        found = true;
+        printf("  Bay %d / %s: firmware %s differs from the model %s majority\n",
+               slots[i].ses_slot + 1, slots[i].device, slots[i].firmware,
+               slots[i].model);
+    }
+    if (enclosure_health.fault_count > 0) {
+        found = true;
+        printf("  Enclosure reports %d noncritical/critical/unrecoverable "
+               "component status%s; press [h] for sensor health\n",
+               enclosure_health.fault_count,
+               enclosure_health.fault_count == 1 ? "" : "es");
+    }
+    if (!found)
+        printf("  None\n");
+}
+
+static const struct slot *find_bay(const struct slot *slots, int count, int bay)
+{
+    for (int i = 0; i < count; i++) {
+        if (slots[i].ses_slot + 1 == bay)
+            return &slots[i];
+    }
+    return NULL;
+}
+
+static void print_counter(const char *label, long value)
+{
+    if (value >= 0)
+        printf("  %-24s %ld\n", label, value);
+    else
+        printf("  %-24s unavailable\n", label);
+}
+
+static void render_trend(const struct slot *slot)
+{
+    FILE *file = fopen(HISTORY_FILE, "r");
+    char line[512];
+    time_t cutoff = time(NULL) - 24 * 60 * 60;
+    long minimum = LONG_MAX, maximum = LONG_MIN;
+    long retained_peak = LONG_MIN;
+    long first_reallocated = -1, last_reallocated = -1;
+    long first_pending = -1, last_pending = -1;
+    int samples = 0;
+
+    if (!file) {
+        printf("  24-hour trend            unavailable\n");
+        return;
+    }
+    while (fgets(line, sizeof(line), file)) {
+        long timestamp, temperature, reallocated, pending, uncorrectable;
+        int bay, severity;
+        char serial[FIELD_LEN];
+
+        if (sscanf(line, "%ld,%d,%127[^,],%ld,%ld,%ld,%ld,%d",
+                   &timestamp, &bay, serial, &temperature, &reallocated,
+                   &pending, &uncorrectable, &severity) != 8)
+            continue;
+        (void)bay;
+        (void)uncorrectable;
+        (void)severity;
+        if (strcmp(serial, slot->serial))
+            continue;
+        if (temperature >= 0 && temperature > retained_peak)
+            retained_peak = temperature;
+        if (timestamp < cutoff)
+            continue;
+        if (temperature >= 0) {
+            if (temperature < minimum)
+                minimum = temperature;
+            if (temperature > maximum)
+                maximum = temperature;
+        }
+        if (samples == 0) {
+            first_reallocated = reallocated;
+            first_pending = pending;
+        }
+        last_reallocated = reallocated;
+        last_pending = pending;
+        samples++;
+    }
+    fclose(file);
+    if (samples == 0) {
+        printf("  24-hour trend            collecting samples\n");
+        return;
+    }
+    printf("  24-hour trend            %d samples", samples);
+    if (minimum != LONG_MAX)
+        printf(", temp %ld-%ldC", minimum, maximum);
+    if (retained_peak != LONG_MIN)
+        printf(", 90-day peak %ldC", retained_peak);
+    if (first_reallocated >= 0 && last_reallocated >= 0)
+        printf(", realloc delta %+ld", last_reallocated - first_reallocated);
+    if (first_pending >= 0 && last_pending >= 0)
+        printf(", pending delta %+ld", last_pending - first_pending);
+    putchar('\n');
+}
+
+static void render_drive_details(const struct slot *slots, int count, int bay)
+{
+    const struct slot *slot;
+
+    if (bay <= 0)
+        return;
+    slot = find_bay(slots, count, bay);
+    if (!slot) {
+        printf("\nDrive details: Bay %d is not present in this enclosure.\n", bay);
+        return;
+    }
+
+    printf("\n%sDrive details: Bay %02d%s\n",
+           severity_color(slot->severity), bay, color_reset());
+    printf("  Device / status          %s / %s\n",
+           slot->device[0] ? slot->device : "empty",
+           severity_name(slot->severity));
+    printf("  Model                    %s\n",
+           slot->model[0] ? slot->model : "unavailable");
+    printf("  Serial                   %s\n",
+           slot->serial[0] ? slot->serial : "unavailable");
+    printf("  WWN                      %s\n",
+           slot->wwn[0] ? slot->wwn : "unavailable");
+    printf("  Interface                %s\n",
+           slot->interface[0] ? slot->interface : "unknown");
+    printf("  Firmware                 %s%s\n",
+           slot->firmware[0] ? slot->firmware : "unavailable",
+           slot->firmware_mismatch ? " (model mismatch)" : "");
+    printf("  Geometry                 %ld-byte logical / %ld-byte physical\n",
+           slot->logical_block_size, slot->physical_block_size);
+    printf("  Media                    %s, ",
+           slot->form_factor[0] ? slot->form_factor : "unknown form factor");
+    if (slot->rpm > 0)
+        printf("%ld RPM\n", slot->rpm);
+    else if (slot->rpm == 0)
+        printf("solid state\n");
+    else
+        printf("rotation rate unavailable\n");
+    printf("  Provisioning             %s\n",
+           slot->provisioning[0] ? slot->provisioning : "unavailable");
+    printf("  Capacity                 %s\n",
+           slot->capacity[0] ? slot->capacity : "unavailable");
+    printf("  Enclosure status         %s\n", slot->enclosure_status);
+    printf("  SMART overall health     %s\n",
+           slot->smart_health[0] ? slot->smart_health : "unavailable");
+    printf("  SMART self-test          %s\n",
+           slot->smart_test[0] ? slot->smart_test : "unavailable");
+    printf("  Locate LED               %s\n",
+           slot->locate > 0 ? "on" : slot->locate == 0 ? "off" : "unavailable");
+    printf("  ZFS pool / vdev          %s / %s\n",
+           slot->zfs_pool[0] ? slot->zfs_pool : "not found",
+           slot->zfs_vdev[0] ? slot->zfs_vdev : "not found");
+    printf("  ZFS state / R/W/C        %s / %ld/%ld/%ld\n",
+           slot->zfs_state[0] ? slot->zfs_state : "unavailable",
+           slot->zfs_read, slot->zfs_write, slot->zfs_checksum);
+    print_counter("Temperature (C)", slot->temperature);
+    print_counter("Temperature trip (C)", slot->temperature_trip);
+    printf("  Configured temp limits   warning %ldC / critical %ldC\n",
+           limits.warn_temperature, limits.crit_temperature);
+    print_counter("Power-on hours", slot->power_on_hours);
+    print_counter("Power cycles", slot->power_cycles);
+    if (!strcmp(slot->interface, "SAS")) {
+        print_counter("Grown defects", slot->sas_grown_defects);
+        print_counter("Read uncorrected errors", slot->sas_read_uncorrected);
+        print_counter("Write uncorrected errors", slot->sas_write_uncorrected);
+        print_counter("Verify uncorrected errors",
+                      slot->sas_verify_uncorrected);
+        print_counter("Non-medium errors", slot->sas_non_medium_errors);
+        print_counter("SAS link rate (Mbps)", slot->sas_link_rate_mbps);
+        print_counter("SAS invalid DWORDs", slot->sas_invalid_dwords);
+        print_counter("SAS disparity errors", slot->sas_disparity_errors);
+        print_counter("SAS loss of sync", slot->sas_loss_sync);
+        print_counter("SAS PHY resets", slot->sas_phy_resets);
+    } else {
+        print_counter("Reallocated sectors", slot->reallocated);
+        print_counter("Pending sectors", slot->pending);
+        print_counter("Offline uncorrectable", slot->uncorrectable);
+        print_counter("UDMA CRC errors", slot->crc_errors);
+        print_counter("Load/unload cycles", slot->load_cycles);
+    }
+    printf("  Self-test history        %s\n",
+           slot->self_test_history[0] ? slot->self_test_history :
+                                        "No completed test data available");
+    if (slot->blocks_read != UINT64_MAX && slot->logical_block_size > 0)
+        printf("  Lifetime read            %.3f TB (%" PRIu64 " blocks)\n",
+               (double)slot->blocks_read * slot->logical_block_size /
+                   1000000000000.0,
+               slot->blocks_read);
+    if (slot->blocks_written != UINT64_MAX && slot->logical_block_size > 0)
+        printf("  Lifetime written         %.3f TB (%" PRIu64 " blocks)\n",
+               (double)slot->blocks_written * slot->logical_block_size /
+                   1000000000000.0,
+               slot->blocks_written);
+    if (slot->read_commands != UINT64_MAX)
+        printf("  Read commands            %" PRIu64 "\n",
+               slot->read_commands);
+    if (slot->write_commands != UINT64_MAX)
+        printf("  Write commands           %" PRIu64 "\n",
+               slot->write_commands);
+    render_trend(slot);
+
+    printf("  Assessment               ");
+    if (!slot->device[0]) {
+        printf("No drive is installed.\n");
+    } else if (slot->severity == SEV_OK) {
+        printf("No monitored enclosure or SMART faults detected.\n");
+    } else if (slot->severity == SEV_UNKNOWN) {
+        printf("Complete SMART data is unavailable; run as root.\n");
+    } else {
+        bool first = true;
+
+        if (strcasecmp(slot->enclosure_status, "OK") != 0) {
+            printf("Enclosure reports %s", slot->enclosure_status);
+            first = false;
+        }
+
+        if (strstr(slot->smart_health, "FAILED") ||
+            strstr(slot->smart_health, "BAD")) {
+            printf("%sSMART self-assessment failed", first ? "" : "; ");
+            first = false;
+        }
+        if (slot->pending > 0) {
+            printf("%s%ld sector%s currently unreadable and awaiting "
+                   "reallocation", first ? "" : "; ", slot->pending,
+                   slot->pending == 1 ? " is" : "s are");
+            first = false;
+        }
+        if (slot->temperature >= limits.crit_temperature) {
+            printf("%stemperature %ldC exceeds critical threshold %ldC",
+                   first ? "" : "; ", slot->temperature,
+                   limits.crit_temperature);
+            first = false;
+        } else if (slot->temperature >= limits.warn_temperature) {
+            printf("%stemperature %ldC exceeds warning threshold %ldC",
+                   first ? "" : "; ", slot->temperature,
+                   limits.warn_temperature);
+            first = false;
+        }
+        if (slot->zfs_state[0] && strcasecmp(slot->zfs_state, "ONLINE")) {
+            printf("%sZFS state is %s", first ? "" : "; ", slot->zfs_state);
+            first = false;
+        }
+        if (slot->zfs_read > 0 || slot->zfs_write > 0 ||
+            slot->zfs_checksum > 0) {
+            printf("%sZFS has R/W/C errors %ld/%ld/%ld", first ? "" : "; ",
+                   slot->zfs_read, slot->zfs_write, slot->zfs_checksum);
+            first = false;
+        }
+        if (slot->uncorrectable > 0) {
+            if (!strcmp(slot->interface, "SAS"))
+                printf("%s%ld total uncorrected SCSI error%s",
+                       first ? "" : "; ", slot->uncorrectable,
+                       slot->uncorrectable == 1 ? "" : "s");
+            else
+                printf("%s%ld offline-uncorrectable sector%s",
+                       first ? "" : "; ", slot->uncorrectable,
+                       slot->uncorrectable == 1 ? "" : "s");
+            first = false;
+        }
+        if (slot->reallocated > 0) {
+            if (!strcmp(slot->interface, "SAS"))
+                printf("%s%ld grown defect%s", first ? "" : "; ",
+                       slot->sas_grown_defects,
+                       slot->sas_grown_defects == 1 ? "" : "s");
+            else
+                printf("%s%ld sector%s already reallocated",
+                       first ? "" : "; ", slot->reallocated,
+                       slot->reallocated == 1 ? "" : "s");
+            first = false;
+        }
+        if (slot->crc_errors > 0)
+            printf("%s%ld recorded interface CRC error%s",
+                   first ? "" : "; ", slot->crc_errors,
+                   slot->crc_errors == 1 ? "" : "s");
+        printf(".\n");
+    }
+    if (detail_events[0])
+        printf("\nRecent events for Bay %02d:\n%s", bay, detail_events);
+    if (show_replacement_workflow) {
+        printf("\nReplacement workflow for Bay %02d:\n", bay);
+        printf("  1. Confirm backups and verify the pool/vdev state shown "
+               "above.\n");
+        printf("  2. Turn on the locate LED with [l] and physically verify "
+               "the bay.\n");
+        printf("  3. Record the stable WWN: %s\n",
+               slot->wwn[0] ? slot->wwn : "<unavailable>");
+        printf("  4. Offline and replace the selected vdev using your "
+               "approved storage procedure.\n");
+        printf("  5. Return here to monitor ZFS state and error counters.\n");
+    }
+}
+
+static bool initialize_history(void)
+{
+    FILE *source;
+    FILE *destination;
+    char temporary[PATH_MAX];
+    char line[512];
+    time_t cutoff = time(NULL) - HISTORY_RETENTION;
+
+    if (mkdir(HISTORY_DIR, 0755) != 0 && errno != EEXIST) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "History disabled: cannot create %s: %s",
+                 HISTORY_DIR, strerror(errno));
+        return false;
+    }
+    source = fopen(HISTORY_FILE, "r");
+    if (!source)
+        return errno == ENOENT;
+    snprintf(temporary, sizeof(temporary), "%s.tmp", HISTORY_FILE);
+    destination = fopen(temporary, "w");
+    if (!destination) {
+        fclose(source);
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "History retention failed: %s", strerror(errno));
+        return false;
+    }
+    while (fgets(line, sizeof(line), source)) {
+        long timestamp;
+
+        if (sscanf(line, "%ld,", &timestamp) == 1 && timestamp >= cutoff)
+            fputs(line, destination);
+    }
+    fclose(source);
+    if (fclose(destination) != 0 || rename(temporary, HISTORY_FILE) != 0) {
+        unlink(temporary);
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "History retention failed: %s", strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static void record_history(const struct slot *slots, int count, bool force)
+{
+    time_t now = time(NULL);
+    FILE *file;
+
+    if (!force && last_history_sample &&
+        now - last_history_sample < HISTORY_INTERVAL)
+        return;
+    file = fopen(HISTORY_FILE, "a");
+    if (!file) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "History write failed: %s", strerror(errno));
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        if (!slots[i].device[0] || !slots[i].serial[0])
+            continue;
+        fprintf(file, "%ld,%d,%s,%ld,%ld,%ld,%ld,%d\n",
+                (long)now, slots[i].ses_slot + 1, slots[i].serial,
+                slots[i].temperature, slots[i].reallocated,
+                slots[i].pending, slots[i].uncorrectable,
+                slots[i].severity);
+    }
+    if (fclose(file) != 0) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "History write failed: %s", strerror(errno));
+        return;
+    }
+    last_history_sample = now;
+}
+
+static void notify_health_changes(const struct slot *slots, int count)
+{
+    static struct {
+        char serial[FIELD_LEN];
+        enum severity severity;
+    } previous[MAX_SLOTS];
+    static int previous_count;
+
+    if (previous_count == 0) {
+        for (int i = 0; i < count && i < MAX_SLOTS; i++) {
+            snprintf(previous[i].serial, sizeof(previous[i].serial), "%s",
+                     slots[i].serial);
+            previous[i].severity = slots[i].severity;
+        }
+        previous_count = count;
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; j < previous_count; j++) {
+            if (!slots[i].serial[0] ||
+                strcmp(slots[i].serial, previous[j].serial))
+                continue;
+            if (slots[i].severity != previous[j].severity) {
+                snprintf(runtime_warning, sizeof(runtime_warning),
+                         "Bay %02d health changed from %s to %s",
+                         slots[i].ses_slot + 1,
+                         severity_name(previous[j].severity),
+                         severity_name(slots[i].severity));
+                syslog(LOG_WARNING, "%s", runtime_warning);
+                previous[j].severity = slots[i].severity;
+            }
+            break;
+        }
+    }
+}
+
+static bool append_text(char *buffer, size_t capacity, size_t *used,
+                        const char *format, ...)
+{
+    va_list arguments;
+    int written;
+
+    if (*used >= capacity)
+        return false;
+    va_start(arguments, format);
+    written = vsnprintf(buffer + *used, capacity - *used, format, arguments);
+    va_end(arguments);
+    if (written < 0 || (size_t)written >= capacity - *used)
+        return false;
+    *used += (size_t)written;
+    return true;
+}
+
+static bool valid_mail_header_value(const char *value)
+{
+    return value[0] && !strchr(value, '\r') && !strchr(value, '\n');
+}
+
+static int build_mail_arguments(char *storage, size_t storage_size,
+                                char **arguments, size_t argument_capacity)
+{
+    char *save = NULL;
+    char *recipient;
+    int count = 3;
+
+    if (snprintf(storage, storage_size, "%s", notifications.mail_to) >=
+        (int)storage_size)
+        return -1;
+    arguments[0] = notifications.sendmail_path;
+    arguments[1] = "-i";
+    arguments[2] = "--";
+    recipient = strtok_r(storage, ",", &save);
+    while (recipient) {
+        trim(recipient);
+        if (!recipient[0] || strpbrk(recipient, "\r\n\t ") ||
+            (size_t)count + 1 >= argument_capacity)
+            return -1;
+        arguments[count++] = recipient;
+        recipient = strtok_r(NULL, ",", &save);
+    }
+    if (count == 3)
+        return -1;
+    arguments[count] = NULL;
+    return count;
+}
+
+static bool submit_mail(const char *subject, const char *body)
+{
+    int descriptors[2];
+    pid_t child;
+    int status;
+    pid_t waited;
+    char *payload;
+    size_t payload_size;
+    size_t payload_length;
+    size_t offset = 0;
+    time_t deadline;
+    bool wrote = true;
+    char recipient_storage[sizeof(notifications.mail_to)];
+    char *mail_arguments[67];
+
+    if (!valid_mail_header_value(notifications.mail_to) ||
+        !valid_mail_header_value(subject)) {
+        syslog(LOG_ERR, "Refusing mail with an invalid header value");
+        return false;
+    }
+    if (build_mail_arguments(recipient_storage, sizeof(recipient_storage),
+                             mail_arguments,
+                             sizeof(mail_arguments) /
+                                 sizeof(mail_arguments[0])) < 0) {
+        syslog(LOG_ERR, "mail_to must contain comma-separated addresses "
+               "without display names");
+        return false;
+    }
+    payload_size = strlen(notifications.mail_to) + strlen(subject) +
+                   strlen(body) + 256;
+    payload = malloc(payload_size);
+    if (!payload) {
+        syslog(LOG_ERR, "Cannot allocate mail payload");
+        return false;
+    }
+    if (snprintf(payload, payload_size,
+                 "To: %s\r\n"
+                 "Subject: %s\r\n"
+                 "Auto-Submitted: auto-generated\r\n"
+                 "X-Enclosure-Monitor: daemon\r\n"
+                 "MIME-Version: 1.0\r\n"
+                 "Content-Type: text/plain; charset=UTF-8\r\n"
+                 "\r\n%s",
+                 notifications.mail_to, subject, body) >=
+        (int)payload_size) {
+        free(payload);
+        return false;
+    }
+    payload_length = strlen(payload);
+    if (pipe(descriptors) != 0) {
+        syslog(LOG_ERR, "Cannot create mail pipe: %s", strerror(errno));
+        free(payload);
+        return false;
+    }
+    child = fork();
+    if (child < 0) {
+        syslog(LOG_ERR, "Cannot start mail transport: %s", strerror(errno));
+        close(descriptors[0]);
+        close(descriptors[1]);
+        free(payload);
+        return false;
+    }
+    if (child == 0) {
+        setpgid(0, 0);
+        if (dup2(descriptors[0], STDIN_FILENO) < 0)
+            _exit(126);
+        close(descriptors[0]);
+        close(descriptors[1]);
+        execv(notifications.sendmail_path, mail_arguments);
+        _exit(127);
+    }
+    setpgid(child, child);
+    close(descriptors[0]);
+    {
+        int flags = fcntl(descriptors[1], F_GETFL);
+
+        if (flags < 0 ||
+            fcntl(descriptors[1], F_SETFL, flags | O_NONBLOCK) < 0)
+            wrote = false;
+    }
+    deadline = time(NULL) + notifications.mail_timeout;
+    while (wrote && offset < payload_length && !stop_requested &&
+           time(NULL) < deadline) {
+        struct pollfd output = {
+            .fd = descriptors[1],
+            .events = POLLOUT
+        };
+        int result = poll(&output, 1, 200);
+
+        if (result < 0) {
+            if (errno == EINTR)
+                continue;
+            wrote = false;
+        } else if (result > 0 && (output.revents & POLLOUT)) {
+            ssize_t count = write(descriptors[1], payload + offset,
+                                  payload_length - offset);
+
+            if (count > 0)
+                offset += (size_t)count;
+            else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+                wrote = false;
+        } else if (result > 0 &&
+                   (output.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            wrote = false;
+        }
+    }
+    if (offset < payload_length)
+        wrote = false;
+    close(descriptors[1]);
+    free(payload);
+
+    do {
+        waited = waitpid(child, &status, WNOHANG);
+        if (waited == 0 && !stop_requested && time(NULL) < deadline)
+            poll(NULL, 0, 100);
+    } while (waited == 0 && !stop_requested && time(NULL) < deadline);
+    if (waited == 0) {
+        time_t terminate_deadline;
+
+        if (kill(-child, SIGTERM) != 0)
+            kill(child, SIGTERM);
+        terminate_deadline = time(NULL) + 2;
+        do {
+            waited = waitpid(child, &status, WNOHANG);
+            if (waited == 0 && time(NULL) < terminate_deadline)
+                poll(NULL, 0, 100);
+        } while (waited == 0 && time(NULL) < terminate_deadline);
+        if (waited == 0) {
+            if (kill(-child, SIGKILL) != 0)
+                kill(child, SIGKILL);
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+        }
+    }
+    if (!wrote || waited < 0 || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        if (waited >= 0 && WIFEXITED(status))
+            syslog(LOG_ERR, "Mail transport failed with exit status %d",
+                   WEXITSTATUS(status));
+        else
+            syslog(LOG_ERR, "Mail transport terminated abnormally");
+        return false;
+    }
+    return true;
+}
+
+static bool severity_notifications_enabled(enum severity severity)
+{
+    if (severity == SEV_WARN)
+        return notifications.notify_warning;
+    if (severity == SEV_CRIT)
+        return notifications.notify_critical;
+    if (severity == SEV_UNKNOWN)
+        return notifications.notify_unknown;
+    return false;
+}
+
+static bool add_alert(struct alert *alerts, int capacity, int *count,
+                      const char *id, const char *source,
+                      enum severity severity,
+                      bool enabled, const char *summary, const char *detail)
+{
+    struct alert *alert;
+
+    if (*count >= capacity)
+        return false;
+    alert = &alerts[(*count)++];
+    snprintf(alert->id, sizeof(alert->id), "%s", id);
+    snprintf(alert->source, sizeof(alert->source), "%s", source);
+    alert->severity = severity;
+    alert->enabled = enabled;
+    snprintf(alert->summary, sizeof(alert->summary), "%s", summary);
+    snprintf(alert->detail, sizeof(alert->detail), "%s", detail);
+    return true;
+}
+
+static void collect_daemon_alerts(const char *enclosure_path,
+                                  const struct slot *slots, int slot_count,
+                                  struct alert *alerts, int capacity,
+                                  int *alert_count)
+{
+    for (int i = 0; i < slot_count; i++) {
+        const struct slot *slot = &slots[i];
+        char identity[FIELD_LEN];
+        char id[256];
+        char summary[256];
+        char detail[1024];
+
+        if (slot->wwn[0])
+            snprintf(identity, sizeof(identity), "%s", slot->wwn);
+        else if (slot->serial[0])
+            snprintf(identity, sizeof(identity), "%s", slot->serial);
+        else
+            snprintf(identity, sizeof(identity), "%s:bay-%d",
+                     enclosure_path, slot->ses_slot + 1);
+
+        if (slot->severity == SEV_WARN || slot->severity == SEV_CRIT ||
+            slot->severity == SEV_UNKNOWN) {
+            snprintf(id, sizeof(id), "drive:%s", identity);
+            snprintf(summary, sizeof(summary), "Bay %02d %s is %s",
+                     slot->ses_slot + 1,
+                     slot->device[0] ? slot->device : "drive",
+                     severity_name(slot->severity));
+            snprintf(detail, sizeof(detail),
+                     "Enclosure: %s\n"
+                     "Model/serial: %s / %s\n"
+                     "Interface/firmware: %s / %s\n"
+                     "SMART: %s; SES: %s; temperature: %ldC\n"
+                     "Reallocated: %ld; pending: %ld; uncorrectable: %ld\n"
+                     "ZFS pool/vdev/state: %s / %s / %s; R/W/C: %ld/%ld/%ld",
+                     enclosure_path, slot->model, slot->serial,
+                     slot->interface, slot->firmware, slot->smart_health,
+                     slot->enclosure_status, slot->temperature,
+                     slot->reallocated, slot->pending, slot->uncorrectable,
+                     slot->zfs_pool[0] ? slot->zfs_pool : "not found",
+                     slot->zfs_vdev[0] ? slot->zfs_vdev : "not found",
+                     slot->zfs_state[0] ? slot->zfs_state : "unavailable",
+                     slot->zfs_read, slot->zfs_write, slot->zfs_checksum);
+            if (!add_alert(alerts, capacity, alert_count, id, enclosure_path,
+                           slot->severity,
+                           severity_notifications_enabled(slot->severity),
+                           summary, detail))
+                return;
+        }
+        if (slot->firmware_mismatch) {
+            snprintf(id, sizeof(id), "firmware:%s", identity);
+            snprintf(summary, sizeof(summary),
+                     "Bay %02d %s has a firmware mismatch",
+                     slot->ses_slot + 1,
+                     slot->device[0] ? slot->device : "drive");
+            snprintf(detail, sizeof(detail),
+                     "Enclosure: %s\nModel: %s\nSerial: %s\nFirmware: %s\n"
+                     "The revision differs from the majority for this model.",
+                     enclosure_path, slot->model, slot->serial,
+                     slot->firmware);
+            if (!add_alert(alerts, capacity, alert_count, id, enclosure_path,
+                           SEV_WARN,
+                           notifications.notify_firmware_mismatch,
+                           summary, detail))
+                return;
+        }
+    }
+    if (enclosure_health.fault_count > 0) {
+        char id[256];
+        char summary[256];
+        char detail[1024];
+
+        snprintf(id, sizeof(id), "enclosure:%s", enclosure_path);
+        snprintf(summary, sizeof(summary),
+                 "%.80s %.80s enclosure reports %d component fault%s",
+                 enclosure_health.vendor, enclosure_health.product,
+                 enclosure_health.fault_count,
+                 enclosure_health.fault_count == 1 ? "" : "s");
+        snprintf(detail, sizeof(detail),
+                 "Enclosure: %s\nFirmware: %s\n"
+                 "PSUs healthy: %d/%d\nFans healthy: %d/%d\n"
+                 "Temperature sensors healthy: %d/%d; maximum: %dC\n"
+                 "Voltage sensors healthy: %d/%d\n"
+                 "Current sensors healthy: %d/%d",
+                 enclosure_path, enclosure_health.firmware,
+                 enclosure_health.psu_ok, enclosure_health.psu_total,
+                 enclosure_health.fan_ok, enclosure_health.fan_total,
+                 enclosure_health.temperature_ok,
+                 enclosure_health.temperature_total,
+                 enclosure_health.temperature_max,
+                 enclosure_health.voltage_ok,
+                 enclosure_health.voltage_total,
+                 enclosure_health.current_ok,
+                 enclosure_health.current_total);
+        add_alert(alerts, capacity, alert_count, id, enclosure_path, SEV_CRIT,
+                  notifications.notify_enclosure_fault, summary, detail);
+    }
+}
+
+static int find_alert_state(const struct alert_state *states, int count,
+                            const char *id)
+{
+    for (int i = 0; i < count; i++) {
+        if (!strcmp(states[i].id, id))
+            return i;
+    }
+    return -1;
+}
+
+static int find_alert(const struct alert *alerts, int count, const char *id)
+{
+    for (int i = 0; i < count; i++) {
+        if (!strcmp(alerts[i].id, id))
+            return i;
+    }
+    return -1;
+}
+
+static bool state_notification_enabled(const struct alert_state *state)
+{
+    if (!strncmp(state->id, "drive:", 6) ||
+        !strncmp(state->id, "scan:", 5))
+        return severity_notifications_enabled(state->severity);
+    if (!strncmp(state->id, "firmware:", 9))
+        return notifications.notify_firmware_mismatch;
+    if (!strncmp(state->id, "enclosure:", 10))
+        return notifications.notify_enclosure_fault;
+    return false;
+}
+
+static int load_alert_state(struct alert_state *states, int capacity)
+{
+    FILE *file = fopen(notifications.state_file, "r");
+    char line[1024];
+    int count = 0;
+
+    if (!file)
+        return errno == ENOENT ? 0 : -1;
+    while (count < capacity && fgets(line, sizeof(line), file)) {
+        char *save = NULL;
+        char *id;
+        char *source;
+        char *severity;
+        char *last_sent;
+        char *summary;
+        long severity_number;
+        long timestamp;
+
+        trim(line);
+        id = strtok_r(line, "\t", &save);
+        source = strtok_r(NULL, "\t", &save);
+        severity = strtok_r(NULL, "\t", &save);
+        last_sent = strtok_r(NULL, "\t", &save);
+        summary = strtok_r(NULL, "\t", &save);
+        if (!id || !source || !severity || !last_sent || !summary)
+            continue;
+        severity_number = strtol(severity, NULL, 10);
+        timestamp = strtol(last_sent, NULL, 10);
+        if (severity_number < SEV_EMPTY || severity_number > SEV_UNKNOWN)
+            continue;
+        snprintf(states[count].id, sizeof(states[count].id), "%s", id);
+        snprintf(states[count].source, sizeof(states[count].source), "%s",
+                 source);
+        states[count].severity = (enum severity)severity_number;
+        states[count].last_sent = (time_t)timestamp;
+        snprintf(states[count].summary, sizeof(states[count].summary), "%s",
+                 summary);
+        count++;
+    }
+    fclose(file);
+    return count;
+}
+
+static bool save_alert_state(const struct alert *alerts, int alert_count,
+                             const struct alert_state *previous,
+                             int previous_count, const bool *notified,
+                             time_t now,
+                             char failed_sources[][256], int failed_count)
+{
+    char temporary[PATH_MAX];
+    int descriptor;
+    FILE *file;
+
+    if (snprintf(temporary, sizeof(temporary), "%s.tmp.%ld",
+                 notifications.state_file, (long)getpid()) >=
+        (int)sizeof(temporary)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    descriptor = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (descriptor < 0)
+        return false;
+    file = fdopen(descriptor, "w");
+    if (!file) {
+        close(descriptor);
+        unlink(temporary);
+        return false;
+    }
+    for (int i = 0; i < alert_count; i++) {
+        int old = find_alert_state(previous, previous_count, alerts[i].id);
+        time_t last_sent = now;
+
+        if (!alerts[i].enabled)
+            continue;
+        if (!notified[i] && old >= 0)
+            last_sent = previous[old].last_sent;
+        fprintf(file, "%s\t%s\t%d\t%ld\t%s\n", alerts[i].id,
+                alerts[i].source,
+                alerts[i].severity, (long)last_sent, alerts[i].summary);
+    }
+    for (int i = 0; i < previous_count; i++) {
+        bool source_failed = false;
+
+        if (find_alert(alerts, alert_count, previous[i].id) >= 0)
+            continue;
+        for (int j = 0; j < failed_count; j++) {
+            if (!strcmp(previous[i].source, failed_sources[j])) {
+                source_failed = true;
+                break;
+            }
+        }
+        if (source_failed)
+            fprintf(file, "%s\t%s\t%d\t%ld\t%s\n", previous[i].id,
+                    previous[i].source, previous[i].severity,
+                    (long)previous[i].last_sent, previous[i].summary);
+    }
+    if (fclose(file) != 0 ||
+        rename(temporary, notifications.state_file) != 0) {
+        unlink(temporary);
+        return false;
+    }
+    return true;
+}
+
+static bool process_daemon_alerts(const struct alert *alerts, int alert_count,
+                                  char failed_sources[][256],
+                                  int failed_count)
+{
+    struct alert_state *previous;
+    bool *notify_current;
+    int previous_count;
+    int event_count = 0;
+    time_t now = time(NULL);
+    char body[MAIL_BODY_SIZE];
+    char subject[512];
+    char hostname[256] = "unknown-host";
+    size_t used = 0;
+    int omitted = 0;
+
+    previous = calloc((size_t)MAX_ALERTS, sizeof(*previous));
+    notify_current = calloc((size_t)alert_count, sizeof(*notify_current));
+    if (!previous || (!notify_current && alert_count > 0)) {
+        free(previous);
+        free(notify_current);
+        syslog(LOG_ERR, "Cannot allocate daemon alert state");
+        return false;
+    }
+    previous_count = load_alert_state(previous, MAX_ALERTS);
+    if (previous_count < 0) {
+        syslog(LOG_ERR, "Cannot read alert state %s: %s",
+               notifications.state_file, strerror(errno));
+        free(previous);
+        free(notify_current);
+        return false;
+    }
+
+    gethostname(hostname, sizeof(hostname));
+    hostname[sizeof(hostname) - 1] = '\0';
+    append_text(body, sizeof(body), &used,
+                "enclosure-monitor alert report for %s\n\n", hostname);
+    for (int i = 0; i < alert_count; i++) {
+        int old = find_alert_state(previous, previous_count, alerts[i].id);
+        const char *kind = NULL;
+
+        if (!alerts[i].enabled) {
+            if (old >= 0 &&
+                previous[old].severity != alerts[i].severity &&
+                state_notification_enabled(&previous[old])) {
+                char block[768];
+                int length;
+
+                event_count++;
+                length = snprintf(
+                    block, sizeof(block),
+                    "[CLEARED] %s\n"
+                    "Previous severity: %s\n"
+                    "Current severity: %s (notifications disabled)\n\n",
+                    previous[old].summary,
+                    severity_name(previous[old].severity),
+                    severity_name(alerts[i].severity));
+                if (length < 0 || (size_t)length >= sizeof(block) ||
+                    used + (size_t)length + 128 >= sizeof(body))
+                    omitted++;
+                else
+                    append_text(body, sizeof(body), &used, "%s", block);
+            }
+            continue;
+        }
+        if (old < 0)
+            kind = "PROBLEM";
+        else if (previous[old].severity != alerts[i].severity)
+            kind = "SEVERITY CHANGED";
+        else if (notifications.reminder_interval > 0 &&
+                 now - previous[old].last_sent >=
+                     notifications.reminder_interval)
+            kind = "REMINDER";
+        if (!kind)
+            continue;
+        notify_current[i] = true;
+        event_count++;
+        {
+            char block[1536];
+            int length = snprintf(block, sizeof(block),
+                                  "[%s] %s\nSeverity: %s\n%s\n\n",
+                                  kind, alerts[i].summary,
+                                  severity_name(alerts[i].severity),
+                                  alerts[i].detail);
+
+            if (length < 0 || (size_t)length >= sizeof(block) ||
+                used + (size_t)length + 128 >= sizeof(body))
+                omitted++;
+            else
+                append_text(body, sizeof(body), &used, "%s", block);
+        }
+    }
+    for (int i = 0; i < previous_count; i++) {
+        bool source_failed = false;
+
+        if (find_alert(alerts, alert_count, previous[i].id) >= 0)
+            continue;
+        for (int j = 0; j < failed_count; j++) {
+            if (!strcmp(previous[i].source, failed_sources[j])) {
+                source_failed = true;
+                break;
+            }
+        }
+        if (source_failed)
+            continue;
+        if (!state_notification_enabled(&previous[i]))
+            continue;
+        event_count++;
+        {
+            char block[768];
+            int length = snprintf(
+                block, sizeof(block),
+                "[RECOVERED] %s\n"
+                "Previous severity: %s\n"
+                "The condition is no longer detected.\n\n",
+                previous[i].summary, severity_name(previous[i].severity));
+
+            if (length < 0 || (size_t)length >= sizeof(block) ||
+                used + (size_t)length + 128 >= sizeof(body))
+                omitted++;
+            else
+                append_text(body, sizeof(body), &used, "%s", block);
+        }
+    }
+    if (omitted > 0)
+        append_text(body, sizeof(body), &used,
+                    "%d additional event detail%s omitted because the "
+                    "message reached its size limit.\n",
+                    omitted, omitted == 1 ? " was" : "s were");
+    if (event_count > 0) {
+        snprintf(subject, sizeof(subject),
+                 "[enclosure-monitor] %d health event%s on %s",
+                 event_count, event_count == 1 ? "" : "s", hostname);
+        if (!submit_mail(subject, body)) {
+            free(previous);
+            free(notify_current);
+            return false;
+        }
+        syslog(LOG_NOTICE, "Sent %d enclosure health notification%s",
+               event_count, event_count == 1 ? "" : "s");
+    }
+    if (!save_alert_state(alerts, alert_count, previous, previous_count,
+                          notify_current, now, failed_sources, failed_count)) {
+        syslog(LOG_ERR, "Cannot save alert state %s: %s",
+               notifications.state_file, strerror(errno));
+        free(previous);
+        free(notify_current);
+        return false;
+    }
+    free(previous);
+    free(notify_current);
+    return true;
+}
+
+static int run_daemon(char enclosure_paths[][PATH_MAX], int enclosure_count,
+                      int interval)
+{
+    int capacity = enclosure_count * (MAX_SLOTS * 2 + 2);
+    struct alert *alerts = calloc((size_t)capacity, sizeof(*alerts));
+    struct slot slots[MAX_SLOTS];
+
+    if (!alerts) {
+        syslog(LOG_ERR, "Cannot allocate daemon alert collection");
+        return EXIT_FAILURE;
+    }
+    syslog(LOG_NOTICE, "Daemon started; checking %d enclosure%s every %d "
+           "seconds", enclosure_count, enclosure_count == 1 ? "" : "s",
+           interval);
+    while (!stop_requested) {
+        int alert_count = 0;
+        char failed_sources[16][256];
+        int failed_count = 0;
+        bool sample_history =
+            !last_history_sample ||
+            time(NULL) - last_history_sample >= HISTORY_INTERVAL;
+
+        for (int i = 0; i < enclosure_count; i++) {
+            int count = scan_enclosure(enclosure_paths[i], slots, MAX_SLOTS);
+
+            if (count < 0) {
+                char id[256];
+                char summary[256];
+                char detail[1024];
+                int saved_errno = errno;
+
+                snprintf(id, sizeof(id), "scan:%s", enclosure_paths[i]);
+                snprintf(summary, sizeof(summary),
+                         "Cannot scan enclosure %.180s", enclosure_paths[i]);
+                snprintf(detail, sizeof(detail), "Error: %s",
+                         strerror(saved_errno));
+                snprintf(failed_sources[failed_count],
+                         sizeof(failed_sources[failed_count]), "%s",
+                         enclosure_paths[i]);
+                failed_count++;
+                add_alert(alerts, capacity, &alert_count, id,
+                          enclosure_paths[i], SEV_CRIT,
+                          notifications.notify_critical, summary, detail);
+                continue;
+            }
+            read_enclosure_health(enclosure_paths[i]);
+            collect_daemon_alerts(enclosure_paths[i], slots, count, alerts,
+                                  capacity, &alert_count);
+            if (sample_history)
+                record_history(slots, count, true);
+        }
+        process_daemon_alerts(alerts, alert_count, failed_sources,
+                              failed_count);
+        for (int elapsed = 0; elapsed < interval && !stop_requested;) {
+            int delay = interval - elapsed;
+            int result;
+
+            if (delay > 1)
+                delay = 1;
+            result = poll(NULL, 0, delay * 1000);
+            if (result >= 0)
+                elapsed += delay;
+            else if (errno != EINTR)
+                break;
+        }
+    }
+    syslog(LOG_NOTICE, "Daemon stopped");
+    free(alerts);
+    return EXIT_SUCCESS;
+}
+
+static bool send_test_email(void)
+{
+    char hostname[256] = "unknown-host";
+    char subject[512];
+    char body[1024];
+
+    gethostname(hostname, sizeof(hostname));
+    hostname[sizeof(hostname) - 1] = '\0';
+    snprintf(subject, sizeof(subject),
+             "[enclosure-monitor] test notification from %s", hostname);
+    snprintf(body, sizeof(body),
+             "This is a test notification from enclosure-monitor on %s.\n"
+             "Mail delivery through %.800s is working.\n",
+             hostname, notifications.sendmail_path);
+    return submit_mail(subject, body);
+}
+
+static void json_string(const char *value)
+{
+    putchar('"');
+    for (; *value; value++) {
+        unsigned char character = (unsigned char)*value;
+
+        if (character == '"' || character == '\\')
+            printf("\\%c", character);
+        else if (character == '\n')
+            printf("\\n");
+        else if (character >= 0x20)
+            putchar(character);
+    }
+    putchar('"');
+}
+
+static void json_u64(uint64_t value)
+{
+    if (value == UINT64_MAX)
+        printf("null");
+    else
+        printf("%" PRIu64, value);
+}
+
+static void export_json(const char *enclosure_path,
+                        const struct slot *slots, int count)
+{
+    printf("{\"timestamp\":%ld,\"enclosure\":", (long)time(NULL));
+    json_string(enclosure_path);
+    printf(",\"hardware\":{\"vendor\":");
+    json_string(enclosure_health.vendor);
+    printf(",\"product\":");
+    json_string(enclosure_health.product);
+    printf(",\"firmware\":");
+    json_string(enclosure_health.firmware);
+    printf(",\"hba_model\":");
+    json_string(enclosure_health.hba_model);
+    printf(",\"hba_firmware\":");
+    json_string(enclosure_health.hba_firmware);
+    printf(",\"hba_bios\":");
+    json_string(enclosure_health.hba_bios);
+    printf(",\"psu_total\":%d,\"psu_ok\":%d,\"fan_total\":%d,"
+           "\"fan_ok\":%d,\"fan_min_rpm\":%d,\"fan_max_rpm\":%d,"
+           "\"temperature_max\":%d,\"voltage_min\":%.2f,"
+           "\"voltage_max\":%.2f,\"current_min\":%.2f,"
+           "\"current_max\":%.2f,\"fault_count\":%d},"
+           "\"drives\":[",
+           enclosure_health.psu_total, enclosure_health.psu_ok,
+           enclosure_health.fan_total, enclosure_health.fan_ok,
+           enclosure_health.fan_min_rpm, enclosure_health.fan_max_rpm,
+           enclosure_health.temperature_max,
+           enclosure_health.voltage_min_centivolts / 100.0,
+           enclosure_health.voltage_max_centivolts / 100.0,
+           enclosure_health.current_min_centiamps / 100.0,
+           enclosure_health.current_max_centiamps / 100.0,
+           enclosure_health.fault_count);
+    for (int i = 0; i < count; i++) {
+        const struct slot *slot = &slots[i];
+
+        if (i)
+            putchar(',');
+        printf("{\"bay\":%d,\"device\":", slot->ses_slot + 1);
+        json_string(slot->device);
+        printf(",\"status\":");
+        json_string(severity_name(slot->severity));
+        printf(",\"model\":");
+        json_string(slot->model);
+        printf(",\"serial\":");
+        json_string(slot->serial);
+        printf(",\"interface\":");
+        json_string(slot->interface);
+        printf(",\"firmware\":");
+        json_string(slot->firmware);
+        printf(",\"form_factor\":");
+        json_string(slot->form_factor);
+        printf(",\"provisioning\":");
+        json_string(slot->provisioning);
+        printf(",\"self_test_history\":");
+        json_string(slot->self_test_history);
+        printf(",\"wwn\":");
+        json_string(slot->wwn);
+        printf(",\"smart_health\":");
+        json_string(slot->smart_health);
+        printf(",\"temperature\":%ld,\"power_on_hours\":%ld,"
+               "\"temperature_trip\":%ld,\"power_cycles\":%ld,"
+               "\"logical_block_size\":%ld,\"physical_block_size\":%ld,"
+               "\"rpm\":%ld,\"load_cycles\":%ld,\"blocks_read\":",
+               slot->temperature, slot->power_on_hours,
+               slot->temperature_trip, slot->power_cycles,
+               slot->logical_block_size, slot->physical_block_size,
+               slot->rpm, slot->load_cycles);
+        json_u64(slot->blocks_read);
+        printf(",\"blocks_written\":");
+        json_u64(slot->blocks_written);
+        printf(",\"read_commands\":");
+        json_u64(slot->read_commands);
+        printf(",\"write_commands\":");
+        json_u64(slot->write_commands);
+        printf(",\"firmware_mismatch\":%s,\"reallocated\":%ld,"
+               "\"pending\":%ld,\"uncorrectable\":%ld,"
+               "\"sas_grown_defects\":%ld,\"sas_read_uncorrected\":%ld,"
+               "\"sas_write_uncorrected\":%ld,"
+               "\"sas_verify_uncorrected\":%ld,"
+               "\"sas_non_medium_errors\":%ld,"
+               "\"sas_link_rate_mbps\":%ld,\"sas_invalid_dwords\":%ld,"
+               "\"sas_disparity_errors\":%ld,\"sas_loss_sync\":%ld,"
+               "\"sas_phy_resets\":%ld,\"zfs_pool\":",
+               slot->firmware_mismatch ? "true" : "false",
+               slot->reallocated, slot->pending, slot->uncorrectable,
+               slot->sas_grown_defects,
+               slot->sas_read_uncorrected, slot->sas_write_uncorrected,
+               slot->sas_verify_uncorrected, slot->sas_non_medium_errors,
+               slot->sas_link_rate_mbps, slot->sas_invalid_dwords,
+               slot->sas_disparity_errors, slot->sas_loss_sync,
+               slot->sas_phy_resets);
+        json_string(slot->zfs_pool);
+        printf(",\"zfs_vdev\":");
+        json_string(slot->zfs_vdev);
+        printf(",\"zfs_state\":");
+        json_string(slot->zfs_state);
+        printf(",\"zfs_read\":%ld,\"zfs_write\":%ld,\"zfs_checksum\":%ld}",
+               slot->zfs_read, slot->zfs_write, slot->zfs_checksum);
+    }
+    printf("]}\n");
+}
+
+static void csv_string(const char *value)
+{
+    putchar('"');
+    for (; *value; value++) {
+        if (*value == '"')
+            putchar('"');
+        putchar(*value);
+    }
+    putchar('"');
+}
+
+static void csv_u64(uint64_t value)
+{
+    if (value != UINT64_MAX)
+        printf("%" PRIu64, value);
+}
+
+static void export_csv(const struct slot *slots, int count)
+{
+    printf("bay,device,status,model,serial,interface,firmware,wwn,"
+           "logical_block_size,physical_block_size,rpm,temperature,"
+           "temperature_trip,power_on_hours,power_cycles,load_cycles,"
+           "blocks_read,blocks_written,read_commands,write_commands,"
+           "reallocated,pending,uncorrectable,sas_grown_defects,"
+           "sas_read_uncorrected,sas_write_uncorrected,"
+           "sas_verify_uncorrected,sas_non_medium_errors,"
+           "sas_link_rate_mbps,sas_invalid_dwords,sas_disparity_errors,"
+           "sas_loss_sync,sas_phy_resets,zfs_pool,zfs_vdev,zfs_state,"
+           "zfs_read,zfs_write,zfs_checksum\n");
+    for (int i = 0; i < count; i++) {
+        const struct slot *slot = &slots[i];
+
+        printf("%d,", slot->ses_slot + 1);
+        csv_string(slot->device);
+        putchar(',');
+        csv_string(severity_name(slot->severity));
+        putchar(',');
+        csv_string(slot->model);
+        putchar(',');
+        csv_string(slot->serial);
+        putchar(',');
+        csv_string(slot->interface);
+        putchar(',');
+        csv_string(slot->firmware);
+        putchar(',');
+        csv_string(slot->wwn);
+        printf(",%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,",
+               slot->logical_block_size, slot->physical_block_size,
+               slot->rpm, slot->temperature, slot->temperature_trip,
+               slot->power_on_hours, slot->power_cycles, slot->load_cycles);
+        csv_u64(slot->blocks_read);
+        putchar(',');
+        csv_u64(slot->blocks_written);
+        putchar(',');
+        csv_u64(slot->read_commands);
+        putchar(',');
+        csv_u64(slot->write_commands);
+        printf(",%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,",
+               slot->reallocated, slot->pending, slot->uncorrectable,
+               slot->sas_grown_defects,
+               slot->sas_read_uncorrected, slot->sas_write_uncorrected,
+               slot->sas_verify_uncorrected, slot->sas_non_medium_errors,
+               slot->sas_link_rate_mbps, slot->sas_invalid_dwords,
+               slot->sas_disparity_errors, slot->sas_loss_sync,
+               slot->sas_phy_resets);
+        csv_string(slot->zfs_pool);
+        putchar(',');
+        csv_string(slot->zfs_vdev);
+        putchar(',');
+        csv_string(slot->zfs_state);
+        printf(",%ld,%ld,%ld\n", slot->zfs_read, slot->zfs_write,
+               slot->zfs_checksum);
+    }
+}
+
+static void render_hardware(void)
+{
+    if (!show_hardware_panel)
+        return;
+    printf("\nHardware and enclosure health:\n");
+    printf("  Enclosure                %s %s, firmware %s\n",
+           enclosure_health.vendor[0] ? enclosure_health.vendor : "unknown",
+           enclosure_health.product[0] ? enclosure_health.product : "unknown",
+           enclosure_health.firmware[0] ? enclosure_health.firmware :
+                                          "unavailable");
+    printf("  HBA                      %s, firmware %s, BIOS %s\n",
+           enclosure_health.hba_model[0] ? enclosure_health.hba_model :
+                                           "unknown",
+           enclosure_health.hba_firmware[0] ?
+               enclosure_health.hba_firmware : "unavailable",
+           enclosure_health.hba_bios[0] ? enclosure_health.hba_bios :
+                                          "unavailable");
+    printf("  Power supplies           %d/%d healthy\n",
+           enclosure_health.psu_ok, enclosure_health.psu_total);
+    printf("  Fans                     %d/%d healthy, %d-%d RPM\n",
+           enclosure_health.fan_ok, enclosure_health.fan_total,
+           enclosure_health.fan_min_rpm, enclosure_health.fan_max_rpm);
+    printf("  Temperature sensors      %d/%d healthy, maximum %dC\n",
+           enclosure_health.temperature_ok,
+           enclosure_health.temperature_total,
+           enclosure_health.temperature_max);
+    printf("  Voltage sensors          %d/%d healthy, %.2f-%.2f V\n",
+           enclosure_health.voltage_ok, enclosure_health.voltage_total,
+           enclosure_health.voltage_min_centivolts / 100.0,
+           enclosure_health.voltage_max_centivolts / 100.0);
+    printf("  Current sensors          %d/%d healthy, %.2f-%.2f A\n",
+           enclosure_health.current_ok, enclosure_health.current_total,
+           enclosure_health.current_min_centiamps / 100.0,
+           enclosure_health.current_max_centiamps / 100.0);
+    printf("  SES component faults     %d\n", enclosure_health.fault_count);
+}
+
+static void render(const char *enclosure_path, const struct slot *slots,
+                   int count, int refresh_seconds, int selected_bay)
+{
+    char timestamp[64];
+    time_t now = time(NULL);
+    struct tm local_time;
+
+    localtime_r(&now, &local_time);
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &local_time);
+    if (use_color)
+        printf("\033[H\033[2J");
+    printf("Disk Enclosure Monitor  %s\n", timestamp);
+    printf("Enclosure: %s  Slots: %d  Refresh: %ds  "
+           "[arrows] select  [i] info  [l] locate  [t] test\n"
+           "[h] hardware  [e] events  [w] replace  [f] filter  [s] sort  "
+           "[n] enclosure  [r] refresh  [q] quit\n",
+           enclosure_path, count, refresh_seconds);
+    printf("View: %s, sort=%s, selected=%s\n\n",
+           filter_problems ? "problems only" : "all drives",
+           sort_mode == 1 ? "severity" : sort_mode == 2 ? "temperature" : "bay",
+           selected_bay > 0 ? "drive details below" : "none");
+    if (runtime_warning[0])
+        printf("%sWarning: %s%s\n\n", severity_color(SEV_WARN),
+               runtime_warning, color_reset());
+
+    int width = terminal_columns();
+    int columns = (width + 1) / (CARD_WIDTH + 1);
+
+    if (columns > 6)
+        columns = 6;
+    if (filter_problems || sort_mode != 0)
+        render_filtered_list(slots, count);
+    else if (columns >= 2)
+        render_grid(slots, count, columns);
+    else
+        render_list(slots, count);
+    render_alerts(slots, count);
+    render_drive_details(slots, count, selected_bay);
+    render_hardware();
+    fflush(stdout);
+}
+
+static int prompt_for_bay(int maximum_bay)
+{
+    char input[4] = "";
+    size_t length = 0;
+
+    printf("\nEnter bay number (1-%d), or Esc to cancel: ", maximum_bay);
+    fflush(stdout);
+
+    while (!stop_requested) {
+        struct pollfd descriptor = {
+            .fd = STDIN_FILENO,
+            .events = POLLIN
+        };
+        int result = poll(&descriptor, 1, -1);
+
+        if (resize_requested)
+            return -1;
+        if (result <= 0 || !(descriptor.revents & POLLIN))
+            continue;
+
+        char key;
+        if (read(STDIN_FILENO, &key, 1) != 1)
+            continue;
+        if (key == 27)
+            return -1;
+        if (key == '\r' || key == '\n') {
+            int bay;
+
+            if (length == 0) {
+                putchar('\a');
+                fflush(stdout);
+                continue;
+            }
+            bay = atoi(input);
+            if (bay >= 1 && bay <= maximum_bay)
+                return bay;
+            putchar('\a');
+            fflush(stdout);
+            continue;
+        }
+        if ((key == 127 || key == '\b') && length > 0) {
+            length--;
+            input[length] = '\0';
+            printf("\b \b");
+            fflush(stdout);
+            continue;
+        }
+        if (isdigit((unsigned char)key) && length < sizeof(input) - 1) {
+            input[length++] = key;
+            input[length] = '\0';
+            putchar(key);
+            fflush(stdout);
+        }
+    }
+    return -1;
+}
+
+static bool confirm_action(const char *message)
+{
+    printf("\n%s [y/N]: ", message);
+    fflush(stdout);
+    while (!stop_requested) {
+        char key;
+
+        if (read(STDIN_FILENO, &key, 1) != 1)
+            continue;
+        if (key == 'y' || key == 'Y') {
+            printf("yes\n");
+            return true;
+        }
+        if (key == 'n' || key == 'N' || key == '\r' ||
+            key == '\n' || key == 27) {
+            printf("no\n");
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool toggle_locate(const char *enclosure_path, const struct slot *slot)
+{
+    char slot_name[32];
+    char path[PATH_MAX + 64];
+    char message[256];
+    FILE *file;
+    int new_value = slot->locate > 0 ? 0 : 1;
+
+    snprintf(message, sizeof(message), "Turn locate LED %s for Bay %02d?",
+             new_value ? "ON" : "OFF", slot->ses_slot + 1);
+    if (!confirm_action(message))
+        return false;
+    snprintf(slot_name, sizeof(slot_name), "%d", slot->ses_slot);
+    if (!build_path(path, sizeof(path), enclosure_path, slot_name, "/locate")) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Locate path is too long");
+        return false;
+    }
+    file = fopen(path, "w");
+    if (!file) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Locate LED failed: %s", strerror(errno));
+        return false;
+    }
+    bool write_failed = fprintf(file, "%d\n", new_value) < 0;
+    if (fclose(file) != 0)
+        write_failed = true;
+    if (write_failed) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Locate LED failed: %s", strerror(errno));
+        return false;
+    }
+    snprintf(runtime_warning, sizeof(runtime_warning),
+             "Bay %02d locate LED turned %s", slot->ses_slot + 1,
+             new_value ? "on" : "off");
+    return true;
+}
+
+static int start_scsi_self_test(const char *device_path, bool extended)
+{
+    unsigned char command[6] = {
+        0x1d, (unsigned char)((extended ? 2 : 1) << 5), 0, 0, 0, 0
+    };
+    unsigned char sense[64] = {0};
+    sg_io_hdr_t request;
+    int descriptor = open(device_path, O_RDWR | O_NONBLOCK);
+    int result = 0;
+
+    if (descriptor < 0)
+        return -errno;
+    memset(&request, 0, sizeof(request));
+    request.interface_id = 'S';
+    request.dxfer_direction = SG_DXFER_NONE;
+    request.cmd_len = sizeof(command);
+    request.mx_sb_len = sizeof(sense);
+    request.cmdp = command;
+    request.sbp = sense;
+    request.timeout = 10000;
+    if (ioctl(descriptor, SG_IO, &request) != 0)
+        result = -errno;
+    else if ((request.info & SG_INFO_OK_MASK) != SG_INFO_OK)
+        result = -EIO;
+    close(descriptor);
+    return result;
+}
+
+static bool start_smart_test(const struct slot *slot)
+{
+    char key;
+    const char *test_type;
+    SkSmartSelfTest test;
+    SkDisk *disk = NULL;
+    SkBool smart_available = FALSE;
+    char message[256];
+    char device_path[PATH_MAX];
+    int result;
+
+    printf("\nSMART test for Bay %02d: [s] short, [l] long, [Esc] cancel: ",
+           slot->ses_slot + 1);
+    fflush(stdout);
+    do {
+        if (read(STDIN_FILENO, &key, 1) != 1)
+            continue;
+        if (key == 27)
+            return false;
+    } while (key != 's' && key != 'S' && key != 'l' && key != 'L');
+    test_type = (key == 's' || key == 'S') ? "short" : "long";
+    test = (key == 's' || key == 'S') ? SK_SMART_SELF_TEST_SHORT :
+                                        SK_SMART_SELF_TEST_EXTENDED;
+    snprintf(message, sizeof(message),
+             "Start %s SMART test on Bay %02d (%.32s)?",
+             test_type, slot->ses_slot + 1, slot->device);
+    if (!confirm_action(message))
+        return false;
+    snprintf(device_path, sizeof(device_path), "/dev/%s", slot->device);
+    snprintf(device_path, sizeof(device_path), "/dev/%s", slot->device);
+    result = sk_disk_open(device_path, &disk);
+    if (result >= 0 &&
+        sk_disk_smart_is_available(disk, &smart_available) >= 0 &&
+        smart_available)
+        result = sk_disk_smart_self_test(disk, test);
+    else
+        result = start_scsi_self_test(device_path,
+                                      test == SK_SMART_SELF_TEST_EXTENDED);
+    if (disk)
+        sk_disk_free(disk);
+    if (result < 0) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "SMART test failed: %s", strerror(-result));
+        return false;
+    }
+    snprintf(runtime_warning, sizeof(runtime_warning),
+             "%s SMART test started on Bay %02d", test_type,
+             slot->ses_slot + 1);
+    return true;
+}
+
+static void load_recent_events(const struct slot *slot)
+{
+    sd_journal *journal = NULL;
+    char device_path[NAME_MAX + 8];
+    int result;
+
+    detail_events[0] = '\0';
+    result = sd_journal_open(&journal, SD_JOURNAL_LOCAL_ONLY);
+    if (result < 0) {
+        snprintf(detail_events, sizeof(detail_events),
+                 "  Unable to read journal events: %s\n", strerror(-result));
+        return;
+    }
+    snprintf(device_path, sizeof(device_path), "/dev/%s", slot->device);
+    sd_journal_seek_realtime_usec(
+        journal, (uint64_t)(time(NULL) - 24 * 60 * 60) * 1000000ULL);
+    while (sd_journal_next(journal) > 0) {
+        const void *data;
+        size_t length;
+        const char *message;
+        size_t message_length;
+        char message_text[1025];
+        size_t used;
+        uint64_t timestamp;
+        char timestamp_text[32] = "";
+        char event[1200];
+
+        if (sd_journal_get_data(journal, "MESSAGE", &data, &length) < 0 ||
+            length <= strlen("MESSAGE="))
+            continue;
+        message = (const char *)data + strlen("MESSAGE=");
+        message_length = length - strlen("MESSAGE=");
+        if (message_length >= sizeof(message_text))
+            message_length = sizeof(message_text) - 1;
+        memcpy(message_text, message, message_length);
+        message_text[message_length] = '\0';
+        if (!strstr(message_text, device_path) &&
+            (!slot->serial[0] || !strstr(message_text, slot->serial)) &&
+            (!slot->wwn[0] || !strstr(message_text, slot->wwn)))
+            continue;
+        if (sd_journal_get_realtime_usec(journal, &timestamp) >= 0) {
+            time_t seconds = (time_t)(timestamp / 1000000ULL);
+            struct tm local_time;
+
+            localtime_r(&seconds, &local_time);
+            strftime(timestamp_text, sizeof(timestamp_text),
+                     "%Y-%m-%d %H:%M:%S ", &local_time);
+        }
+        snprintf(event, sizeof(event), "  %s%.1000s\n", timestamp_text,
+                 message_text);
+        used = strlen(detail_events);
+        if (used + strlen(event) + 1 >= sizeof(detail_events))
+            break;
+        strcat(detail_events, event);
+    }
+    sd_journal_close(journal);
+    if (!detail_events[0])
+        snprintf(detail_events, sizeof(detail_events),
+                 "  No matching events in the last 24 hours.\n");
+}
+
+static int read_arrow_delta(void)
+{
+    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN};
+    char sequence[2];
+
+    if (poll(&input, 1, 50) <= 0 || read(STDIN_FILENO, &sequence[0], 1) != 1 ||
+        sequence[0] != '[')
+        return 0;
+    if (poll(&input, 1, 50) <= 0 || read(STDIN_FILENO, &sequence[1], 1) != 1)
+        return 0;
+    switch (sequence[1]) {
+    case 'A':
+        return -6;
+    case 'B':
+        return 6;
+    case 'C':
+        return 1;
+    case 'D':
+        return -1;
+    default:
+        return 0;
+    }
+}
+
+static bool configure_terminal(void)
+{
+    struct termios raw;
+
+    if (!isatty(STDIN_FILENO))
+        return false;
+    if (tcgetattr(STDIN_FILENO, &original_termios) != 0)
+        return false;
+    raw = original_termios;
+    raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) != 0)
+        return false;
+    termios_changed = true;
+    return true;
+}
+
+static bool parse_long_value(const char *value, long *result)
+{
+    char *end;
+    long parsed;
+
+    errno = 0;
+    parsed = strtol(value, &end, 10);
+    if (errno || end == value)
+        return false;
+    while (isspace((unsigned char)*end))
+        end++;
+    if (*end)
+        return false;
+    *result = parsed;
+    return true;
+}
+
+static bool parse_bool_value(const char *value, bool *result)
+{
+    if (!strcasecmp(value, "true") || !strcasecmp(value, "yes") ||
+        !strcmp(value, "1")) {
+        *result = true;
+        return true;
+    }
+    if (!strcasecmp(value, "false") || !strcasecmp(value, "no") ||
+        !strcmp(value, "0")) {
+        *result = false;
+        return true;
+    }
+    return false;
+}
+
+static bool copy_config_value(char *destination, size_t capacity,
+                              const char *value)
+{
+    int written = snprintf(destination, capacity, "%s", value);
+
+    return written >= 0 && (size_t)written < capacity;
+}
+
+static bool load_config(const char *path, bool required)
+{
+    FILE *file = fopen(path, "r");
+    char line[2048];
+    char *key = NULL;
+    int line_number = 0;
+
+    if (!file) {
+        if (!required && errno == ENOENT)
+            return true;
+        fprintf(stderr, "Cannot read config %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    while (fgets(line, sizeof(line), file)) {
+        char *separator;
+        char *value;
+
+        line_number++;
+        trim(line);
+        if (!line[0] || line[0] == '#')
+            continue;
+        separator = strchr(line, '=');
+        if (!separator) {
+            fprintf(stderr, "%s:%d: invalid configuration line\n",
+                    path, line_number);
+            fclose(file);
+            return false;
+        }
+        *separator = '\0';
+        key = line;
+        value = separator + 1;
+        trim(key);
+        trim(value);
+        if (!key[0] || !value[0]) {
+            fprintf(stderr, "%s:%d: setting requires a value\n",
+                    path, line_number);
+            fclose(file);
+            return false;
+        }
+        if (!strcmp(key, "warn_reallocated") ||
+            !strcmp(key, "crit_pending") ||
+            !strcmp(key, "warn_uncorrectable") ||
+            !strcmp(key, "warn_temperature") ||
+            !strcmp(key, "crit_temperature") ||
+            !strcmp(key, "daemon_interval") ||
+            !strcmp(key, "reminder_interval") ||
+            !strcmp(key, "mail_timeout")) {
+            long parsed;
+
+            if (!parse_long_value(value, &parsed)) {
+                fprintf(stderr, "%s:%d: %s requires an integer\n",
+                        path, line_number, key);
+                fclose(file);
+                return false;
+            }
+            if (!strcmp(key, "warn_reallocated"))
+                limits.warn_reallocated = parsed;
+            else if (!strcmp(key, "crit_pending"))
+                limits.crit_pending = parsed;
+            else if (!strcmp(key, "warn_uncorrectable"))
+                limits.warn_uncorrectable = parsed;
+            else if (!strcmp(key, "warn_temperature"))
+                limits.warn_temperature = parsed;
+            else if (!strcmp(key, "crit_temperature"))
+                limits.crit_temperature = parsed;
+            else if (!strcmp(key, "daemon_interval"))
+                notifications.daemon_interval = parsed;
+            else if (!strcmp(key, "reminder_interval"))
+                notifications.reminder_interval = parsed;
+            else
+                notifications.mail_timeout = parsed;
+        } else if (!strcmp(key, "notify_warning") ||
+                   !strcmp(key, "notify_critical") ||
+                   !strcmp(key, "notify_unknown") ||
+                   !strcmp(key, "notify_firmware_mismatch") ||
+                   !strcmp(key, "notify_enclosure_fault")) {
+            bool parsed;
+
+            if (!parse_bool_value(value, &parsed)) {
+                fprintf(stderr, "%s:%d: %s requires true or false\n",
+                        path, line_number, key);
+                fclose(file);
+                return false;
+            }
+            if (!strcmp(key, "notify_warning"))
+                notifications.notify_warning = parsed;
+            else if (!strcmp(key, "notify_critical"))
+                notifications.notify_critical = parsed;
+            else if (!strcmp(key, "notify_unknown"))
+                notifications.notify_unknown = parsed;
+            else if (!strcmp(key, "notify_firmware_mismatch"))
+                notifications.notify_firmware_mismatch = parsed;
+            else
+                notifications.notify_enclosure_fault = parsed;
+        } else if (!strcmp(key, "mail_to")) {
+            if (!copy_config_value(notifications.mail_to,
+                                   sizeof(notifications.mail_to), value))
+                goto value_too_long;
+        } else if (!strcmp(key, "sendmail_path")) {
+            if (!copy_config_value(notifications.sendmail_path,
+                                   sizeof(notifications.sendmail_path), value))
+                goto value_too_long;
+        } else if (!strcmp(key, "state_file")) {
+            if (!copy_config_value(notifications.state_file,
+                                   sizeof(notifications.state_file), value))
+                goto value_too_long;
+        } else {
+            fprintf(stderr, "%s:%d: unknown setting %s\n",
+                    path, line_number, key);
+            fclose(file);
+            return false;
+        }
+    }
+    fclose(file);
+    if (limits.warn_reallocated < 0 || limits.crit_pending < 0 ||
+        limits.warn_uncorrectable < 0 ||
+        limits.warn_temperature < 0 || limits.crit_temperature < 0 ||
+        limits.warn_temperature > limits.crit_temperature) {
+        fprintf(stderr, "%s: invalid health threshold range\n", path);
+        return false;
+    }
+    return true;
+
+value_too_long:
+    fprintf(stderr, "%s:%d: value for %s is too long\n",
+            path, line_number, key);
+    fclose(file);
+    return false;
+}
+
+static bool validate_daemon_config(const char *path)
+{
+    char recipient_storage[sizeof(notifications.mail_to)];
+    char *mail_arguments[67];
+
+    if (notifications.daemon_interval < 1 ||
+        notifications.daemon_interval > 86400 ||
+        notifications.reminder_interval < 0 ||
+        notifications.mail_timeout < 1 ||
+        notifications.mail_timeout > 300) {
+        fprintf(stderr, "%s: daemon_interval must be 1-86400 and "
+                "reminder_interval must be nonnegative; mail_timeout must "
+                "be 1-300\n", path);
+        return false;
+    }
+    if (!valid_mail_header_value(notifications.mail_to) ||
+        build_mail_arguments(recipient_storage, sizeof(recipient_storage),
+                             mail_arguments,
+                             sizeof(mail_arguments) /
+                                 sizeof(mail_arguments[0])) < 0) {
+        fprintf(stderr, "%s: mail_to is missing or invalid\n", path);
+        return false;
+    }
+    if (notifications.sendmail_path[0] != '/' ||
+        access(notifications.sendmail_path, X_OK) != 0) {
+        fprintf(stderr, "%s: sendmail_path must name an executable absolute "
+                "path\n", path);
+        return false;
+    }
+    if (notifications.state_file[0] != '/') {
+        fprintf(stderr, "%s: state_file must be an absolute path\n", path);
+        return false;
+    }
+    return true;
+}
+
+static void usage(const char *program)
+{
+    printf("Usage: %s [--interval SECONDS] [--enclosure PATH] [--once] "
+           "[--export json|csv] [--config PATH] [--daemon|--test-email]\n",
+           program);
+}
+
+int main(int argc, char **argv)
+{
+    char enclosure_path[PATH_MAX] = "";
+    char enclosure_paths[16][PATH_MAX];
+    struct slot slots[MAX_SLOTS];
+    int refresh_seconds = 30;
+    int selected_bay = 0;
+    int enclosure_count = 0;
+    int enclosure_index = 0;
+    bool once = false;
+    const char *export_format = NULL;
+    const char *config_path = "/etc/enclosure-monitor.conf";
+    bool custom_config = false;
+    bool interval_set = false;
+    bool daemon_mode = false;
+    bool test_email = false;
+    bool interactive;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--interval") && i + 1 < argc) {
+            refresh_seconds = atoi(argv[++i]);
+            if (refresh_seconds < 1)
+                refresh_seconds = 1;
+            interval_set = true;
+        } else if (!strcmp(argv[i], "--enclosure") && i + 1 < argc) {
+            snprintf(enclosure_path, sizeof(enclosure_path), "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--once")) {
+            once = true;
+        } else if (!strcmp(argv[i], "--export") && i + 1 < argc) {
+            export_format = argv[++i];
+            if (strcmp(export_format, "json") &&
+                strcmp(export_format, "csv")) {
+                fprintf(stderr, "Export format must be json or csv\n");
+                return EXIT_FAILURE;
+            }
+            once = true;
+        } else if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+            config_path = argv[++i];
+            custom_config = true;
+        } else if (!strcmp(argv[i], "--daemon")) {
+            daemon_mode = true;
+        } else if (!strcmp(argv[i], "--test-email")) {
+            test_email = true;
+        } else if (!strcmp(argv[i], "--help")) {
+            usage(argv[0]);
+            return EXIT_SUCCESS;
+        } else {
+            usage(argv[0]);
+            return EXIT_FAILURE;
+        }
+    }
+    if ((daemon_mode || test_email) && (once || export_format) ) {
+        fprintf(stderr, "--daemon/--test-email cannot be combined with "
+                "--once or --export\n");
+        return EXIT_FAILURE;
+    }
+    if (daemon_mode && test_email) {
+        fprintf(stderr, "--daemon and --test-email are mutually exclusive\n");
+        return EXIT_FAILURE;
+    }
+    if (!load_config(config_path, custom_config || daemon_mode || test_email))
+        return EXIT_FAILURE;
+    if ((daemon_mode || test_email) &&
+        !validate_daemon_config(config_path))
+        return EXIT_FAILURE;
+    if (daemon_mode && !interval_set)
+        refresh_seconds = (int)notifications.daemon_interval;
+    openlog("enclosure-monitor", LOG_PID, LOG_DAEMON);
+    if ((daemon_mode || test_email) && signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        fprintf(stderr, "Cannot ignore SIGPIPE: %s\n", strerror(errno));
+        return EXIT_FAILURE;
+    }
+    if (test_email)
+        return send_test_email() ? EXIT_SUCCESS : EXIT_FAILURE;
+
+    if (enclosure_path[0]) {
+        snprintf(enclosure_paths[0], sizeof(enclosure_paths[0]), "%s",
+                 enclosure_path);
+        enclosure_count = 1;
+    } else {
+        enclosure_count = discover_populated_enclosures(
+            enclosure_paths, (int)(sizeof(enclosure_paths) /
+                                   sizeof(enclosure_paths[0])));
+        if (enclosure_count > 0)
+            snprintf(enclosure_path, sizeof(enclosure_path), "%s",
+                     enclosure_paths[0]);
+        else if (!find_enclosure(enclosure_path, sizeof(enclosure_path))) {
+            fprintf(stderr,
+                    "No SES enclosure found under /sys/class/enclosure\n");
+            return EXIT_FAILURE;
+        } else {
+            snprintf(enclosure_paths[0], sizeof(enclosure_paths[0]), "%s",
+                     enclosure_path);
+            enclosure_count = 1;
+        }
+    }
+
+    use_color = !daemon_mode && isatty(STDOUT_FILENO);
+    interactive = !daemon_mode && configure_terminal();
+    if (!interactive && !daemon_mode)
+        once = true;
+
+    atexit(restore_terminal);
+    if (!install_signal_handler(SIGINT, handle_signal) ||
+        !install_signal_handler(SIGTERM, handle_signal) ||
+        !install_signal_handler(SIGWINCH, handle_resize)) {
+        fprintf(stderr, "Cannot install signal handlers: %s\n",
+                strerror(errno));
+        return EXIT_FAILURE;
+    }
+    if (use_color)
+        printf("\033[?25l");
+    initialize_history();
+    if (daemon_mode)
+        return run_daemon(enclosure_paths, enclosure_count, refresh_seconds);
+
+    do {
+        int count = scan_enclosure(enclosure_path, slots, MAX_SLOTS);
+
+        if (count < 0) {
+            fprintf(stderr, "Cannot read enclosure %s: %s\n",
+                    enclosure_path, strerror(errno));
+            return EXIT_FAILURE;
+        }
+        read_enclosure_health(enclosure_path);
+        notify_health_changes(slots, count);
+        record_history(slots, count, false);
+        if (export_format) {
+            if (runtime_warning[0])
+                fprintf(stderr, "Warning: %s\n", runtime_warning);
+            if (!strcmp(export_format, "json"))
+                export_json(enclosure_path, slots, count);
+            else
+                export_csv(slots, count);
+            break;
+        }
+        render(enclosure_path, slots, count, refresh_seconds, selected_bay);
+        if (once)
+            break;
+
+        time_t refresh_at = time(NULL) + refresh_seconds;
+        while (!stop_requested) {
+            struct pollfd input = {
+                .fd = STDIN_FILENO,
+                .events = POLLIN
+            };
+            time_t now = time(NULL);
+            int remaining_ms;
+            int result;
+
+            if (resize_requested) {
+                resize_requested = 0;
+                render(enclosure_path, slots, count, refresh_seconds,
+                       selected_bay);
+                continue;
+            }
+            if (now >= refresh_at)
+                break;
+            remaining_ms = (int)(refresh_at - now) * 1000;
+            result = poll(&input, 1, remaining_ms);
+
+            if (resize_requested) {
+                resize_requested = 0;
+                render(enclosure_path, slots, count, refresh_seconds,
+                       selected_bay);
+                continue;
+            }
+            if (result > 0 && (input.revents & POLLIN)) {
+                char key;
+
+                if (read(STDIN_FILENO, &key, 1) != 1)
+                    continue;
+                if (key == 'q' || key == 'Q') {
+                    stop_requested = 1;
+                    break;
+                }
+                if (key == 'r' || key == 'R')
+                    break;
+                if (key == 27) {
+                    int delta = read_arrow_delta();
+
+                    if (delta) {
+                        if (selected_bay <= 0)
+                            selected_bay = 1;
+                        else {
+                            selected_bay += delta;
+                            if (selected_bay < 1)
+                                selected_bay = 1;
+                            if (selected_bay > count)
+                                selected_bay = count;
+                        }
+                        detail_events[0] = '\0';
+                        show_replacement_workflow = false;
+                        render(enclosure_path, slots, count, refresh_seconds,
+                               selected_bay);
+                    }
+                    continue;
+                }
+                if (key == 'i' || key == 'I') {
+                    int bay = prompt_for_bay(count);
+
+                    if (bay > 0) {
+                        selected_bay = bay;
+                        detail_events[0] = '\0';
+                        show_replacement_workflow = false;
+                    }
+                    if (resize_requested)
+                        resize_requested = 0;
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'f' || key == 'F') {
+                    filter_problems = !filter_problems;
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'h' || key == 'H') {
+                    show_hardware_panel = !show_hardware_panel;
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 's' || key == 'S') {
+                    sort_mode = (sort_mode + 1) % 3;
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'l' || key == 'L' ||
+                    key == 't' || key == 'T') {
+                    const struct slot *selected;
+
+                    if (selected_bay <= 0)
+                        selected_bay = prompt_for_bay(count);
+                    selected = find_bay(slots, count, selected_bay);
+                    if (selected && selected->device[0]) {
+                        if (key == 'l' || key == 'L')
+                            toggle_locate(enclosure_path, selected);
+                        else
+                            start_smart_test(selected);
+                        break;
+                    }
+                    snprintf(runtime_warning, sizeof(runtime_warning),
+                             "Select an occupied bay before using this action");
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'e' || key == 'E') {
+                    const struct slot *selected =
+                        find_bay(slots, count, selected_bay);
+
+                    if (selected && selected->device[0])
+                        load_recent_events(selected);
+                    else
+                        snprintf(runtime_warning, sizeof(runtime_warning),
+                                 "Select an occupied bay to view events");
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'w' || key == 'W') {
+                    if (selected_bay > 0)
+                        show_replacement_workflow =
+                            !show_replacement_workflow;
+                    else
+                        snprintf(runtime_warning, sizeof(runtime_warning),
+                                 "Select a bay to view replacement steps");
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'n' || key == 'N') {
+                    if (enclosure_count > 1) {
+                        enclosure_index =
+                            (enclosure_index + 1) % enclosure_count;
+                        snprintf(enclosure_path, sizeof(enclosure_path), "%s",
+                                 enclosure_paths[enclosure_index]);
+                        selected_bay = 0;
+                        detail_events[0] = '\0';
+                        show_replacement_workflow = false;
+                        break;
+                    } else {
+                        snprintf(runtime_warning, sizeof(runtime_warning),
+                                 "No additional populated enclosure detected");
+                        render(enclosure_path, slots, count, refresh_seconds,
+                               selected_bay);
+                    }
+                }
+            }
+        }
+    } while (!stop_requested);
+
+    return EXIT_SUCCESS;
+}
