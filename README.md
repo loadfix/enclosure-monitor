@@ -34,6 +34,12 @@ Display the installed application version:
 enclosure-monitor --version
 ```
 
+Validate daemon configuration without scanning hardware or sending mail:
+
+```sh
+sudo enclosure-monitor --check-config
+```
+
 ## Daemon and email alerts
 
 Daemon mode runs in the foreground for systemd, checks every populated
@@ -44,7 +50,8 @@ sudo ./enclosure-monitor --daemon
 ```
 
 The daemon sends a consolidated email when a configured condition is first
-detected, changes severity, or recovers. Unresolved alerts are repeated after
+detected, changes severity or monitored counters, or recovers. Unresolved
+alerts are repeated after
 `reminder_interval`; set it to `0` to disable reminders. Alert state is
 persisted in `/var/lib/enclosure-monitor/daemon-state.tsv`, so restarting the
 service does not resend unchanged problems. `mail_timeout` bounds delivery so
@@ -84,6 +91,11 @@ sudo systemctl enable --now enclosure-monitor.service
 The service remains in the foreground, handles `SIGTERM` cleanly, monitors all
 discovered populated enclosures, and writes operational messages to
 `journalctl -u enclosure-monitor.service`.
+
+Only one daemon instance can hold the state lock. The service reports readiness
+and watchdog heartbeats to systemd, reloads configuration on `SIGHUP` or
+`systemctl reload enclosure-monitor`, and immediately rescans after relevant
+kernel block, SCSI, enclosure, or SAS hot-plug events.
 
 ### Debian package
 
@@ -133,8 +145,13 @@ driver identity, SAS address, PCI location and IDs, negotiated and maximum
 PCIe link width/speed, queue resources, controller resets/recovery, PCIe AER
 counters, power-supply and fan health, fan speeds, enclosure temperatures,
 voltage/current ranges, and component fault counts. A reduced PCIe link width
-is shown explicitly. SAS details also include negotiated link rate, invalid
+is shown explicitly. Installed temperature sensors are listed individually
+with their SES names, values, status, and over/under-temperature flags; the
+same records are included in JSON exports and enclosure-fault emails. SAS
+details also include negotiated link rate, invalid
 DWORDs, disparity errors, synchronization losses, and PHY resets.
+HBA width, reset, and PCIe AER samples are retained in
+`/var/lib/enclosure-monitor/hba-history.csv`; the panel shows 24-hour deltas.
 
 ## History and alerts
 
@@ -171,6 +188,12 @@ notify_critical=true
 notify_unknown=false
 notify_firmware_mismatch=true
 notify_enclosure_fault=true
+notify_hba_fault=true
+notify_self_test=true
+expected_hba_pcie_width=0
+short_test_interval_days=0
+long_test_interval_days=0
+self_test_hour=2
 mail_to=root
 sendmail_path=/usr/local/sbin/m365-sendmail
 ```
@@ -184,6 +207,12 @@ SMART overall health, SES slot status, and ZFS state/error counters. Firmware
 and enclosure-component alerts can be enabled independently. Unknown SMART
 states are disabled by default to avoid noisy notifications for unsupported
 devices.
+
+An expected HBA PCIe width of `0` disables width alerts. Automatic SMART tests
+are also disabled by default. When enabled, the daemon starts at most one due
+test per scan during `self_test_hour`, skips unhealthy or already-testing
+drives, remembers schedules across restarts, and reports changed completion
+results.
 
 The dashboard immediately responds to terminal resize events. It uses up to six
 columns of bay cards, reflows to fewer columns as the terminal narrows, and
@@ -199,6 +228,11 @@ numbers.
 - Runtime libraries: `libatasmart`, `libzfs`, and `libsystemd`
 - Build tools: a C11 compiler, Make, and pkg-config
 - Build headers: `libatasmart-dev`, `libzfslinux-dev`, and `libsystemd-dev`
+
+Run hardware-free parser and daemon-support tests with `make test`. Protocol
+decoding is separated into reusable drive and SES parser modules, while daemon
+locking, systemd notification, watchdog, and uevent handling live in the
+daemon-support module.
 
 SMART, ZFS, journal, SES, and locate-LED access use library or kernel
 interfaces directly. Interactive and export modes do not execute command-line

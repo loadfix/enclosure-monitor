@@ -55,6 +55,8 @@ Use the smallest relevant checks for a change. Common checks include:
 sudo ./enclosure-monitor --export json | jq .
 sudo ./enclosure-monitor --export csv
 sudo ./enclosure-monitor --test-email
+sudo ./enclosure-monitor --check-config
+make test
 ```
 
 Do not send a real test email unless mail delivery is part of the requested
@@ -71,6 +73,7 @@ When changing daemon behavior, cover:
 - Mail transport failure and timeout.
 - Clean `SIGTERM` handling.
 - Transient enclosure scan failure without false recoveries.
+- SIGHUP reload, watchdog heartbeat, lock contention, and hot-plug rescans.
 
 ## Behavioral requirements
 

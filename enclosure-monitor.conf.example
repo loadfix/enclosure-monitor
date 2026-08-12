@@ -10,6 +10,13 @@ daemon_interval=300
 reminder_interval=86400
 mail_timeout=30
 
+# Optional HBA and SMART self-test policy. A width of 0 disables the expected
+# PCIe width alert. Test intervals of 0 disable automatic scheduling.
+expected_hba_pcie_width=0
+short_test_interval_days=0
+long_test_interval_days=0
+self_test_hour=2
+
 # Conditions that generate email. Drive warning/critical states are calculated
 # using the thresholds above plus SMART, ZFS, and SES health.
 notify_warning=true
@@ -17,6 +24,8 @@ notify_critical=true
 notify_unknown=false
 notify_firmware_mismatch=true
 notify_enclosure_fault=true
+notify_hba_fault=true
+notify_self_test=true
 
 # Mail is submitted to this host's Microsoft 365 sendmail-compatible wrapper
 # without invoking a shell. The wrapper resolves root to its configured

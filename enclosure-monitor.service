@@ -6,8 +6,10 @@ After=network-online.target
 ConditionPathExists=/etc/enclosure-monitor.conf
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=/usr/local/sbin/enclosure-monitor --daemon
+ExecReload=/bin/kill -HUP $MAINPID
+WatchdogSec=60s
 Restart=on-failure
 RestartSec=30s
 StateDirectory=enclosure-monitor

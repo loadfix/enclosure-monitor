@@ -10,3 +10,7 @@
 *.changes
 *.deb
 *.ddeb
+/tests/test_drive_parser
+/tests/test_ses_parser
+/tests/test_daemon_support
+/tests/test_alert_logic

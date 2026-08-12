@@ -1,0 +1,587 @@
+#include "ses_parser.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+
+#define SES_ELEMENT_TYPE_POWER_SUPPLY 0x02U
+#define SES_ELEMENT_TYPE_COOLING 0x03U
+#define SES_ELEMENT_TYPE_TEMPERATURE 0x04U
+#define SES_ELEMENT_TYPE_VOLTAGE 0x12U
+#define SES_ELEMENT_TYPE_CURRENT 0x13U
+#define SES_PARSER_MAX_TYPE_HEADERS 128
+
+struct ses_type_header {
+    uint8_t type;
+    uint8_t count;
+    uint8_t subenclosure_id;
+};
+
+static uint16_t ses_be16(const uint8_t *bytes)
+{
+    return (uint16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
+}
+
+static uint32_t ses_be32(const uint8_t *bytes)
+{
+    return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
+           ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+}
+
+static void ses_copy_c_string(char *destination, size_t destination_size,
+                              const char *source)
+{
+    size_t index;
+
+    if (destination_size == 0U)
+        return;
+    for (index = 0U; index + 1U < destination_size &&
+                     source[index] != '\0';
+         index++)
+        destination[index] = source[index];
+    destination[index] = '\0';
+}
+
+static void ses_copy_status_name(char *destination, size_t destination_size,
+                                 uint8_t status_code)
+{
+    ses_copy_c_string(destination, destination_size,
+                      ses_status_code_name(status_code));
+}
+
+static void ses_set_default_temperature_name(
+    struct ses_parser_temperature_element *element)
+{
+    (void)snprintf(element->name, sizeof(element->name), "Temperature %zu",
+                   element->ordinal + 1U);
+}
+
+static void ses_set_temperature_name(
+    struct ses_parser_temperature_element *element)
+{
+    const char *start = element->descriptor;
+    const char *end;
+    size_t length;
+
+    if (strncmp(start, "NM=", 3U) == 0)
+        start += 3;
+    end = strchr(start, ';');
+    if (end == NULL)
+        end = start + strlen(start);
+    while (end > start && end[-1] == ' ')
+        end--;
+    length = (size_t)(end - start);
+    if (length >= sizeof(element->name))
+        length = sizeof(element->name) - 1U;
+    memcpy(element->name, start, length);
+    element->name[length] = '\0';
+    if (element->name[0] == '\0')
+        ses_set_default_temperature_name(element);
+}
+
+static void ses_copy_trimmed_text(char *destination, size_t destination_size,
+                                  const uint8_t *source, size_t source_length,
+                                  bool *truncated)
+{
+    size_t end;
+    size_t index;
+    size_t written;
+
+    if (truncated != NULL)
+        *truncated = false;
+    if (destination_size == 0U)
+        return;
+
+    end = source_length;
+    while (end > 0U &&
+           (source[end - 1U] == 0U || source[end - 1U] == ' '))
+        end--;
+
+    written = 0U;
+    for (index = 0U; index < end; index++) {
+        unsigned char byte = source[index];
+
+        if (byte == 0U)
+            break;
+        if (written + 1U >= destination_size) {
+            if (truncated != NULL)
+                *truncated = true;
+            break;
+        }
+        destination[written++] =
+            (byte >= 32U && byte <= 126U) ? (char)byte : '?';
+    }
+    destination[written] = '\0';
+}
+
+static unsigned ses_status_rank(uint8_t status_code)
+{
+    switch (status_code) {
+    case SES_ELEMENT_STATUS_UNRECOVERABLE:
+        return 4U;
+    case SES_ELEMENT_STATUS_CRITICAL:
+        return 3U;
+    case SES_ELEMENT_STATUS_NONCRITICAL:
+        return 2U;
+    case SES_ELEMENT_STATUS_OK:
+        return 1U;
+    default:
+        return 0U;
+    }
+}
+
+static enum ses_parser_error ses_validate_page(
+    const uint8_t *page, size_t page_length, uint8_t expected_page_code,
+    size_t *declared_length, uint32_t *generation_code)
+{
+    size_t total_length;
+
+    if (page == NULL || declared_length == NULL || generation_code == NULL)
+        return SES_PARSER_ERR_ARGUMENT;
+    if (page_length < 8U)
+        return SES_PARSER_ERR_TRUNCATED;
+    if (page[0] != expected_page_code)
+        return SES_PARSER_ERR_PAGE_CODE;
+
+    total_length = (size_t)ses_be16(page + 2) + 4U;
+    if (total_length < 8U)
+        return SES_PARSER_ERR_MALFORMED;
+    if (total_length > page_length)
+        return SES_PARSER_ERR_TRUNCATED;
+
+    *declared_length = total_length;
+    *generation_code = ses_be32(page + 4);
+    return SES_PARSER_OK;
+}
+
+static enum ses_parser_error ses_parse_configuration(
+    const uint8_t *page, size_t page_length,
+    struct ses_type_header headers[SES_PARSER_MAX_TYPE_HEADERS],
+    size_t *header_count, uint32_t *generation_code)
+{
+    enum ses_parser_error error;
+    size_t declared_length;
+    size_t subenclosure_count;
+    size_t offset;
+    size_t parsed_headers;
+    size_t type_text_length;
+    size_t index;
+
+    error = ses_validate_page(page, page_length, 0x01U, &declared_length,
+                              generation_code);
+    if (error != SES_PARSER_OK)
+        return error;
+
+    subenclosure_count = (size_t)page[1] + 1U;
+    offset = 8U;
+    parsed_headers = 0U;
+
+    for (index = 0U; index < subenclosure_count; index++) {
+        size_t descriptor_length;
+        size_t next_offset;
+        size_t additional_headers;
+
+        if (offset + 4U > declared_length)
+            return SES_PARSER_ERR_MALFORMED;
+
+        descriptor_length = (size_t)page[offset + 3U];
+        next_offset = offset + 4U;
+        if (descriptor_length > declared_length - next_offset)
+            return SES_PARSER_ERR_MALFORMED;
+
+        additional_headers = (size_t)page[offset + 2U];
+        if (additional_headers >
+            (size_t)SES_PARSER_MAX_TYPE_HEADERS - parsed_headers)
+            return SES_PARSER_ERR_BOUNDS;
+
+        parsed_headers += additional_headers;
+        offset = next_offset + descriptor_length;
+    }
+
+    if (parsed_headers > (declared_length - offset) / 4U)
+        return SES_PARSER_ERR_MALFORMED;
+
+    type_text_length = 0U;
+    for (index = 0U; index < parsed_headers; index++) {
+        headers[index].type = page[offset];
+        headers[index].count = page[offset + 1U];
+        headers[index].subenclosure_id = page[offset + 2U];
+        type_text_length += (size_t)page[offset + 3U];
+        offset += 4U;
+    }
+    if (type_text_length != declared_length - offset)
+        return SES_PARSER_ERR_MALFORMED;
+
+    *header_count = parsed_headers;
+    return SES_PARSER_OK;
+}
+
+static void ses_update_temperature_summary(
+    struct ses_parser_result *result,
+    const struct ses_type_header *header,
+    size_t header_index, size_t element_index, const uint8_t *entry)
+{
+    struct ses_parser_temperature_element *element;
+    uint8_t status_code;
+    int raw_temperature;
+    int temperature_celsius;
+
+    element = &result->temperature_elements[result->temperature_element_count];
+    memset(element, 0, sizeof(*element));
+
+    status_code = (uint8_t)(entry[0] & 0x0fU);
+    raw_temperature = (int)entry[2];
+    temperature_celsius = raw_temperature - 20;
+
+    element->header_index = header_index;
+    element->element_index = element_index;
+    element->ordinal = result->temperature_element_count;
+    element->subenclosure_id = header->subenclosure_id;
+    element->status_code = status_code;
+    ses_copy_status_name(element->status_name, sizeof(element->status_name),
+                         status_code);
+    element->installed = status_code != SES_ELEMENT_STATUS_NOT_INSTALLED;
+    element->is_fault = ses_status_code_is_fault(status_code);
+    element->temperature_valid = element->installed && raw_temperature != 0;
+    element->temperature_celsius =
+        element->temperature_valid ? temperature_celsius : 0;
+    element->ut_warning = (entry[3] & 0x01U) != 0U;
+    element->ut_failure = (entry[3] & 0x02U) != 0U;
+    element->ot_warning = (entry[3] & 0x04U) != 0U;
+    element->ot_failure = (entry[3] & 0x08U) != 0U;
+    ses_set_default_temperature_name(element);
+
+    result->temperatures.element_count++;
+    if (element->installed) {
+        result->temperatures.installed_count++;
+        result->aggregates.temperature_total++;
+        if (status_code == SES_ELEMENT_STATUS_OK) {
+            result->temperatures.ok_count++;
+            result->aggregates.temperature_ok++;
+        }
+        if (element->is_fault)
+            result->temperatures.fault_count++;
+        if (element->temperature_valid &&
+            temperature_celsius > result->aggregates.temperature_max)
+            result->aggregates.temperature_max = temperature_celsius;
+    } else {
+        result->temperatures.not_installed_count++;
+    }
+
+    result->temperature_element_count++;
+}
+
+static enum ses_parser_error ses_parse_status(
+    const uint8_t *page, size_t page_length,
+    const struct ses_type_header *headers, size_t header_count,
+    uint32_t *generation_code, struct ses_parser_result *result)
+{
+    enum ses_parser_error error;
+    size_t declared_length;
+    size_t offset;
+    size_t header_index;
+    bool have_temperature_overall;
+
+    error = ses_validate_page(page, page_length, 0x02U, &declared_length,
+                              generation_code);
+    if (error != SES_PARSER_OK)
+        return error;
+
+    offset = 8U;
+    have_temperature_overall = false;
+
+    for (header_index = 0U; header_index < header_count; header_index++) {
+        const struct ses_type_header *header = &headers[header_index];
+        uint8_t overall_status;
+        size_t element_index;
+
+        if (offset + 4U > declared_length)
+            return SES_PARSER_ERR_MALFORMED;
+
+        overall_status = (uint8_t)(page[offset] & 0x0fU);
+        if (header->type == SES_ELEMENT_TYPE_TEMPERATURE) {
+            if (!have_temperature_overall ||
+                ses_status_rank(overall_status) >
+                    ses_status_rank(result->temperatures.overall_status_code)) {
+                result->temperatures.overall_status_code = overall_status;
+                ses_copy_status_name(
+                    result->temperatures.overall_status_name,
+                    sizeof(result->temperatures.overall_status_name),
+                    overall_status);
+            }
+            have_temperature_overall = true;
+        }
+        offset += 4U;
+
+        for (element_index = 0U; element_index < (size_t)header->count;
+             element_index++) {
+            const uint8_t *entry;
+            uint8_t status_code;
+
+            if (offset + 4U > declared_length)
+                return SES_PARSER_ERR_MALFORMED;
+
+            entry = page + offset;
+            status_code = (uint8_t)(entry[0] & 0x0fU);
+
+            if (ses_status_code_is_fault(status_code))
+                result->aggregates.fault_count++;
+
+            switch (header->type) {
+            case SES_ELEMENT_TYPE_POWER_SUPPLY:
+                if (status_code != SES_ELEMENT_STATUS_NOT_INSTALLED) {
+                    result->aggregates.psu_total++;
+                    if (status_code == SES_ELEMENT_STATUS_OK)
+                        result->aggregates.psu_ok++;
+                }
+                break;
+            case SES_ELEMENT_TYPE_COOLING:
+                if (status_code != SES_ELEMENT_STATUS_NOT_INSTALLED) {
+                    int rpm;
+
+                    rpm = (((int)(entry[1] & 0x07U) << 8) | entry[2]) * 10;
+                    result->aggregates.fan_total++;
+                    if (status_code == SES_ELEMENT_STATUS_OK)
+                        result->aggregates.fan_ok++;
+                    if (rpm > 0 &&
+                        (!result->aggregates.fan_min_rpm ||
+                         rpm < result->aggregates.fan_min_rpm))
+                        result->aggregates.fan_min_rpm = rpm;
+                    if (rpm > result->aggregates.fan_max_rpm)
+                        result->aggregates.fan_max_rpm = rpm;
+                }
+                break;
+            case SES_ELEMENT_TYPE_TEMPERATURE:
+                if (result->temperature_element_count >=
+                    SES_PARSER_MAX_TEMPERATURE_ELEMENTS)
+                    return SES_PARSER_ERR_BOUNDS;
+                ses_update_temperature_summary(result, header, header_index,
+                                               element_index, entry);
+                break;
+            case SES_ELEMENT_TYPE_VOLTAGE:
+                if (status_code != SES_ELEMENT_STATUS_NOT_INSTALLED) {
+                    result->aggregates.voltage_total++;
+                    if (status_code == SES_ELEMENT_STATUS_OK) {
+                        int value = (int)ses_be16(entry + 2);
+
+                        value = (int)(int16_t)value;
+                        if (result->aggregates.voltage_ok == 0) {
+                            result->aggregates.voltage_min_centivolts = value;
+                            result->aggregates.voltage_max_centivolts = value;
+                        }
+                        result->aggregates.voltage_ok++;
+                        if (value < result->aggregates.voltage_min_centivolts)
+                            result->aggregates.voltage_min_centivolts = value;
+                        if (value >
+                            result->aggregates.voltage_max_centivolts)
+                            result->aggregates.voltage_max_centivolts = value;
+                    }
+                }
+                break;
+            case SES_ELEMENT_TYPE_CURRENT:
+                if (status_code != SES_ELEMENT_STATUS_NOT_INSTALLED) {
+                    result->aggregates.current_total++;
+                    if (status_code == SES_ELEMENT_STATUS_OK) {
+                        int value = (int)ses_be16(entry + 2);
+
+                        value = (int)(int16_t)value;
+                        if (result->aggregates.current_ok == 0) {
+                            result->aggregates.current_min_centiamps = value;
+                            result->aggregates.current_max_centiamps = value;
+                        }
+                        result->aggregates.current_ok++;
+                        if (value < result->aggregates.current_min_centiamps)
+                            result->aggregates.current_min_centiamps = value;
+                        if (value > result->aggregates.current_max_centiamps)
+                            result->aggregates.current_max_centiamps = value;
+                    }
+                }
+                break;
+            default:
+                break;
+            }
+
+            offset += 4U;
+        }
+    }
+
+    if (offset != declared_length)
+        return SES_PARSER_ERR_MALFORMED;
+
+    if (!have_temperature_overall)
+        ses_copy_status_name(result->temperatures.overall_status_name,
+                             sizeof(result->temperatures.overall_status_name),
+                             result->temperatures.overall_status_code);
+
+    return SES_PARSER_OK;
+}
+
+static enum ses_parser_error ses_parse_descriptors(
+    const uint8_t *page, size_t page_length,
+    const struct ses_type_header *headers, size_t header_count,
+    uint32_t *generation_code, struct ses_parser_result *result)
+{
+    enum ses_parser_error error;
+    size_t declared_length;
+    size_t offset;
+    size_t header_index;
+    size_t temperature_index;
+
+    error = ses_validate_page(page, page_length, 0x07U, &declared_length,
+                              generation_code);
+    if (error != SES_PARSER_OK)
+        return error;
+
+    offset = 8U;
+    temperature_index = 0U;
+
+    for (header_index = 0U; header_index < header_count; header_index++) {
+        size_t element_index;
+        size_t descriptor_length;
+
+        if (offset + 4U > declared_length)
+            return SES_PARSER_ERR_MALFORMED;
+
+        descriptor_length = (size_t)ses_be16(page + offset + 2U);
+        offset += 4U;
+        if (descriptor_length > declared_length - offset)
+            return SES_PARSER_ERR_MALFORMED;
+        offset += descriptor_length;
+
+        for (element_index = 0U;
+             element_index < (size_t)headers[header_index].count;
+             element_index++) {
+            if (offset + 4U > declared_length)
+                return SES_PARSER_ERR_MALFORMED;
+
+            descriptor_length = (size_t)ses_be16(page + offset + 2U);
+            offset += 4U;
+            if (descriptor_length > declared_length - offset)
+                return SES_PARSER_ERR_MALFORMED;
+
+            if (headers[header_index].type == SES_ELEMENT_TYPE_TEMPERATURE) {
+                struct ses_parser_temperature_element *element;
+
+                if (temperature_index >= result->temperature_element_count)
+                    return SES_PARSER_ERR_MALFORMED;
+
+                element = &result->temperature_elements[temperature_index];
+                ses_copy_trimmed_text(element->descriptor,
+                                      sizeof(element->descriptor),
+                                      page + offset, descriptor_length,
+                                      &element->descriptor_truncated);
+                element->has_descriptor = element->descriptor[0] != '\0';
+                if (element->has_descriptor)
+                    ses_set_temperature_name(element);
+                temperature_index++;
+            }
+
+            offset += descriptor_length;
+        }
+    }
+
+    if (offset != declared_length)
+        return SES_PARSER_ERR_MALFORMED;
+    if (temperature_index != result->temperature_element_count)
+        return SES_PARSER_ERR_MALFORMED;
+
+    return SES_PARSER_OK;
+}
+
+enum ses_parser_error ses_parser_parse(
+    struct ses_parser_result *result,
+    const uint8_t *configuration_page, size_t configuration_length,
+    const uint8_t *status_page, size_t status_length,
+    const uint8_t *descriptor_page, size_t descriptor_length)
+{
+    struct ses_type_header headers[SES_PARSER_MAX_TYPE_HEADERS];
+    size_t header_count;
+    enum ses_parser_error error;
+
+    if (result == NULL || configuration_page == NULL || status_page == NULL ||
+        configuration_length == 0U || status_length == 0U)
+        return SES_PARSER_ERR_ARGUMENT;
+    if ((descriptor_page == NULL) != (descriptor_length == 0U))
+        return SES_PARSER_ERR_ARGUMENT;
+
+    memset(result, 0, sizeof(*result));
+    result->aggregates.temperature_max = INT_MIN;
+    ses_copy_status_name(result->temperatures.overall_status_name,
+                         sizeof(result->temperatures.overall_status_name),
+                         SES_ELEMENT_STATUS_UNSUPPORTED);
+
+    error = ses_parse_configuration(configuration_page, configuration_length,
+                                    headers, &header_count,
+                                    &result->configuration_generation_code);
+    if (error != SES_PARSER_OK)
+        return error;
+
+    error = ses_parse_status(status_page, status_length, headers, header_count,
+                             &result->status_generation_code, result);
+    if (error != SES_PARSER_OK)
+        return error;
+    if (result->aggregates.temperature_max == INT_MIN)
+        result->aggregates.temperature_max = 0;
+
+    if (descriptor_page != NULL) {
+        error = ses_parse_descriptors(
+            descriptor_page, descriptor_length, headers, header_count,
+            &result->descriptor_generation_code, result);
+        if (error != SES_PARSER_OK)
+            return error;
+        result->has_descriptor_page = true;
+    }
+
+    return SES_PARSER_OK;
+}
+
+const char *ses_parser_error_string(enum ses_parser_error error)
+{
+    switch (error) {
+    case SES_PARSER_OK:
+        return "ok";
+    case SES_PARSER_ERR_ARGUMENT:
+        return "invalid argument";
+    case SES_PARSER_ERR_PAGE_CODE:
+        return "unexpected page code";
+    case SES_PARSER_ERR_TRUNCATED:
+        return "truncated page";
+    case SES_PARSER_ERR_MALFORMED:
+        return "malformed page";
+    case SES_PARSER_ERR_BOUNDS:
+        return "bounded array overflow";
+    default:
+        return "unknown parser error";
+    }
+}
+
+const char *ses_status_code_name(uint8_t status_code)
+{
+    switch (status_code) {
+    case SES_ELEMENT_STATUS_UNSUPPORTED:
+        return "Unsupported";
+    case SES_ELEMENT_STATUS_OK:
+        return "OK";
+    case SES_ELEMENT_STATUS_CRITICAL:
+        return "Critical";
+    case SES_ELEMENT_STATUS_NONCRITICAL:
+        return "Noncritical";
+    case SES_ELEMENT_STATUS_UNRECOVERABLE:
+        return "Unrecoverable";
+    case SES_ELEMENT_STATUS_NOT_INSTALLED:
+        return "Not installed";
+    case SES_ELEMENT_STATUS_UNKNOWN:
+        return "Unknown";
+    case SES_ELEMENT_STATUS_NOT_AVAILABLE:
+        return "Not available";
+    default:
+        return "Reserved";
+    }
+}
+
+bool ses_status_code_is_fault(uint8_t status_code)
+{
+    return status_code == SES_ELEMENT_STATUS_NONCRITICAL ||
+           status_code == SES_ELEMENT_STATUS_CRITICAL ||
+           status_code == SES_ELEMENT_STATUS_UNRECOVERABLE;
+}

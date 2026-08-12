@@ -34,6 +34,9 @@ health notifications.
 .B \-\-test\-email
 Submit a test message through the configured sendmail-compatible transport.
 .TP
+.B \-\-check\-config
+Validate configuration and exit without scanning hardware or sending mail.
+.TP
 .B \-\-version
 Display the application version and exit.
 .TP
@@ -57,6 +60,12 @@ The default configuration file is
 It defines SMART and temperature thresholds, daemon and reminder intervals,
 notification categories, the recipient, and the sendmail-compatible transport.
 See the installed file for documented defaults.
+.SH DAEMON
+Daemon mode holds a single-instance lock, reports readiness and watchdog
+heartbeats to systemd, reloads configuration on
+.BR SIGHUP ,
+and immediately rescans after relevant block, SCSI, SES, or SAS kernel
+uevents. Optional SMART self-test schedules are disabled by default.
 .SH FILES
 .TP
 .I /etc/enclosure-monitor.conf
@@ -65,8 +74,17 @@ Health, daemon, and notification configuration.
 .I /var/lib/enclosure-monitor/history.csv
 Retained health samples.
 .TP
+.I /var/lib/enclosure-monitor/hba-history.csv
+Retained HBA PCIe width, reset, and AER samples.
+.TP
 .I /var/lib/enclosure-monitor/daemon-state.tsv
 Persistent notification state used to suppress duplicate mail after restarts.
+.TP
+.I /var/lib/enclosure-monitor/selftest-state.tsv
+Persistent SMART self-test schedule and completion state.
+.TP
+.I /var/lib/enclosure-monitor/daemon.lock
+Single-instance daemon lock.
 .TP
 .I /usr/lib/systemd/system/enclosure-monitor.service
 Packaged systemd service.
