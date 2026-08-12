@@ -28,6 +28,12 @@ For a non-interactive snapshot:
 sudo ./enclosure-monitor --once
 ```
 
+Display the installed application version:
+
+```sh
+enclosure-monitor --version
+```
+
 ## Daemon and email alerts
 
 Daemon mode runs in the foreground for systemd, checks every populated
@@ -85,7 +91,7 @@ Install a locally built package, review the conffile, test mail, and then
 explicitly enable the service:
 
 ```sh
-sudo apt install ./enclosure-monitor_1.0.2_amd64.deb
+sudo apt install ./enclosure-monitor_1.0.3_amd64.deb
 sudo editor /etc/enclosure-monitor.conf
 sudo enclosure-monitor --test-email
 sudo systemctl enable --now enclosure-monitor.service

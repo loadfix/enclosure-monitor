@@ -2,6 +2,7 @@
 set -eu
 
 enclosure-monitor --help | grep -q -- '--daemon'
+enclosure-monitor --version | grep -Eq '^enclosure-monitor [0-9]+\.[0-9]+\.[0-9]+$'
 test -x /usr/sbin/enclosure-monitor
 test -f /lib/systemd/system/enclosure-monitor.service ||
     test -f /usr/lib/systemd/system/enclosure-monitor.service

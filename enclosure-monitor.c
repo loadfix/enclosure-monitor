@@ -40,6 +40,10 @@
 #define MAIL_BODY_SIZE 65536
 #define DEFAULT_MAIL_TIMEOUT 30
 
+#ifndef ENCLOSURE_MONITOR_VERSION
+#define ENCLOSURE_MONITOR_VERSION "development"
+#endif
+
 enum severity {
     SEV_EMPTY,
     SEV_OK,
@@ -3538,7 +3542,8 @@ static bool validate_daemon_config(const char *path)
 static void usage(const char *program)
 {
     printf("Usage: %s [--interval SECONDS] [--enclosure PATH] [--once] "
-           "[--export json|csv] [--config PATH] [--daemon|--test-email]\n",
+           "[--export json|csv] [--config PATH] [--daemon|--test-email] "
+           "[--version]\n",
            program);
 }
 
@@ -3585,6 +3590,9 @@ int main(int argc, char **argv)
             daemon_mode = true;
         } else if (!strcmp(argv[i], "--test-email")) {
             test_email = true;
+        } else if (!strcmp(argv[i], "--version")) {
+            printf("enclosure-monitor %s\n", ENCLOSURE_MONITOR_VERSION);
+            return EXIT_SUCCESS;
         } else if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
             return EXIT_SUCCESS;

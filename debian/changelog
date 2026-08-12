@@ -1,3 +1,9 @@
+enclosure-monitor (1.0.3) noble; urgency=medium
+
+  * Add the --version command-line option.
+
+ -- Ben <ben@ayrton.com.au>  Wed, 12 Aug 2026 14:18:35 +1000
+
 enclosure-monitor (1.0.2) noble; urgency=medium
 
   * Reuse the Microsoft 365 sendmail wrapper configured for smartd.
