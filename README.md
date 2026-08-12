@@ -140,12 +140,15 @@ rotation rate, provisioning, workload statistics, temperature limits and
 retained peaks, and self-test history. Firmware revisions are compared across
 matching drive models and mismatches appear as alerts.
 
-The hardware panel reports enclosure/expander and HBA firmware, HBA chip and
-driver identity, SAS address, PCI location and IDs, negotiated and maximum
-PCIe link width/speed, queue resources, controller resets/recovery, PCIe AER
-counters, power-supply and fan health, fan speeds, enclosure temperatures,
-voltage/current ranges, and component fault counts. A reduced PCIe link width
-is shown explicitly. Installed temperature sensors are listed individually
+The hardware panel reports enclosure and HBA firmware, HBA chip and driver
+identity, SAS address, PCI location and IDs, negotiated and maximum PCIe link
+width/speed, queue resources, controller resets/recovery, PCIe AER counters,
+power-supply and fan health, fan speeds, enclosure temperatures,
+voltage/current ranges, and component fault counts. Each SES SAS module is
+listed with its Linux expander name, vendor/product identity, revision, active
+path, SES status, PHY count, and SAS address. These module records are also
+included in JSON exports. A reduced PCIe link width is shown explicitly.
+Installed temperature sensors are listed individually
 with their SES names, values, status, and over/under-temperature flags; the
 same records are included in JSON exports and enclosure-fault emails. SAS
 details also include negotiated link rate, invalid

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #define SES_PARSER_MAX_TEMPERATURE_ELEMENTS 128
+#define SES_PARSER_MAX_EXPANDER_ELEMENTS 16
 #define SES_PARSER_TEXT_LEN 128
 #define SES_PARSER_STATUS_NAME_LEN 24
 
@@ -60,6 +61,25 @@ struct ses_parser_temperature_summary {
     int fault_count;
 };
 
+struct ses_parser_expander_element {
+    size_t header_index;
+    size_t element_index;
+    size_t global_element_index;
+    size_t ordinal;
+    uint8_t subenclosure_id;
+    uint8_t status_code;
+    char status_name[SES_PARSER_STATUS_NAME_LEN];
+    char descriptor[SES_PARSER_TEXT_LEN];
+    bool has_descriptor;
+    bool descriptor_truncated;
+    char name[SES_PARSER_TEXT_LEN];
+    bool installed;
+    bool is_fault;
+    bool additional_status_valid;
+    unsigned phy_count;
+    uint64_t sas_address;
+};
+
 struct ses_parser_aggregates {
     int psu_total;
     int psu_ok;
@@ -85,19 +105,26 @@ struct ses_parser_result {
     uint32_t configuration_generation_code;
     uint32_t status_generation_code;
     uint32_t descriptor_generation_code;
+    uint32_t additional_status_generation_code;
     bool has_descriptor_page;
+    bool has_additional_status_page;
     struct ses_parser_aggregates aggregates;
     struct ses_parser_temperature_summary temperatures;
     size_t temperature_element_count;
     struct ses_parser_temperature_element
         temperature_elements[SES_PARSER_MAX_TEMPERATURE_ELEMENTS];
+    size_t expander_element_count;
+    struct ses_parser_expander_element
+        expander_elements[SES_PARSER_MAX_EXPANDER_ELEMENTS];
 };
 
 enum ses_parser_error ses_parser_parse(
     struct ses_parser_result *result,
     const uint8_t *configuration_page, size_t configuration_length,
     const uint8_t *status_page, size_t status_length,
-    const uint8_t *descriptor_page, size_t descriptor_length);
+    const uint8_t *descriptor_page, size_t descriptor_length,
+    const uint8_t *additional_status_page,
+    size_t additional_status_length);
 
 const char *ses_parser_error_string(enum ses_parser_error error);
 const char *ses_status_code_name(uint8_t status_code);

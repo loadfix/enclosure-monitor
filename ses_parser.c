@@ -9,6 +9,7 @@
 #define SES_ELEMENT_TYPE_TEMPERATURE 0x04U
 #define SES_ELEMENT_TYPE_VOLTAGE 0x12U
 #define SES_ELEMENT_TYPE_CURRENT 0x13U
+#define SES_ELEMENT_TYPE_SAS_EXPANDER 0x18U
 #define SES_PARSER_MAX_TYPE_HEADERS 128
 
 struct ses_type_header {
@@ -26,6 +27,15 @@ static uint32_t ses_be32(const uint8_t *bytes)
 {
     return ((uint32_t)bytes[0] << 24) | ((uint32_t)bytes[1] << 16) |
            ((uint32_t)bytes[2] << 8) | (uint32_t)bytes[3];
+}
+
+static uint64_t ses_be64(const uint8_t *bytes)
+{
+    uint64_t value = 0;
+
+    for (size_t index = 0; index < 8U; index++)
+        value = (value << 8) | bytes[index];
+    return value;
 }
 
 static void ses_copy_c_string(char *destination, size_t destination_size,
@@ -77,6 +87,13 @@ static void ses_set_temperature_name(
     element->name[length] = '\0';
     if (element->name[0] == '\0')
         ses_set_default_temperature_name(element);
+}
+
+static void ses_set_default_expander_name(
+    struct ses_parser_expander_element *element)
+{
+    (void)snprintf(element->name, sizeof(element->name), "SAS module %zu",
+                   element->ordinal + 1U);
 }
 
 static void ses_copy_trimmed_text(char *destination, size_t destination_size,
@@ -280,6 +297,7 @@ static enum ses_parser_error ses_parse_status(
     size_t declared_length;
     size_t offset;
     size_t header_index;
+    size_t global_element_index;
     bool have_temperature_overall;
 
     error = ses_validate_page(page, page_length, 0x02U, &declared_length,
@@ -289,6 +307,7 @@ static enum ses_parser_error ses_parse_status(
 
     offset = 8U;
     have_temperature_overall = false;
+    global_element_index = 0U;
 
     for (header_index = 0U; header_index < header_count; header_index++) {
         const struct ses_type_header *header = &headers[header_index];
@@ -397,11 +416,38 @@ static enum ses_parser_error ses_parse_status(
                     }
                 }
                 break;
+            case SES_ELEMENT_TYPE_SAS_EXPANDER: {
+                struct ses_parser_expander_element *element;
+
+                if (result->expander_element_count >=
+                    SES_PARSER_MAX_EXPANDER_ELEMENTS)
+                    return SES_PARSER_ERR_BOUNDS;
+                element = &result->expander_elements[
+                    result->expander_element_count];
+                memset(element, 0, sizeof(*element));
+                element->header_index = header_index;
+                element->element_index = element_index;
+                element->global_element_index = global_element_index;
+                element->ordinal = result->expander_element_count;
+                element->subenclosure_id = header->subenclosure_id;
+                element->status_code = status_code;
+                ses_copy_status_name(element->status_name,
+                                     sizeof(element->status_name),
+                                     status_code);
+                element->installed =
+                    status_code != SES_ELEMENT_STATUS_NOT_INSTALLED;
+                element->is_fault =
+                    ses_status_code_is_fault(status_code);
+                ses_set_default_expander_name(element);
+                result->expander_element_count++;
+                break;
+            }
             default:
                 break;
             }
 
             offset += 4U;
+            global_element_index++;
         }
     }
 
@@ -426,6 +472,7 @@ static enum ses_parser_error ses_parse_descriptors(
     size_t offset;
     size_t header_index;
     size_t temperature_index;
+    size_t expander_index;
 
     error = ses_validate_page(page, page_length, 0x07U, &declared_length,
                               generation_code);
@@ -434,6 +481,7 @@ static enum ses_parser_error ses_parse_descriptors(
 
     offset = 8U;
     temperature_index = 0U;
+    expander_index = 0U;
 
     for (header_index = 0U; header_index < header_count; header_index++) {
         size_t element_index;
@@ -474,6 +522,22 @@ static enum ses_parser_error ses_parse_descriptors(
                 if (element->has_descriptor)
                     ses_set_temperature_name(element);
                 temperature_index++;
+            } else if (headers[header_index].type ==
+                       SES_ELEMENT_TYPE_SAS_EXPANDER) {
+                struct ses_parser_expander_element *element;
+
+                if (expander_index >= result->expander_element_count)
+                    return SES_PARSER_ERR_MALFORMED;
+                element = &result->expander_elements[expander_index];
+                ses_copy_trimmed_text(element->descriptor,
+                                      sizeof(element->descriptor),
+                                      page + offset, descriptor_length,
+                                      &element->descriptor_truncated);
+                element->has_descriptor = element->descriptor[0] != '\0';
+                if (element->has_descriptor)
+                    ses_copy_c_string(element->name, sizeof(element->name),
+                                      element->descriptor);
+                expander_index++;
             }
 
             offset += descriptor_length;
@@ -484,15 +548,68 @@ static enum ses_parser_error ses_parse_descriptors(
         return SES_PARSER_ERR_MALFORMED;
     if (temperature_index != result->temperature_element_count)
         return SES_PARSER_ERR_MALFORMED;
+    if (expander_index != result->expander_element_count)
+        return SES_PARSER_ERR_MALFORMED;
 
     return SES_PARSER_OK;
+}
+
+static enum ses_parser_error ses_parse_additional_status(
+    const uint8_t *page, size_t page_length, uint32_t *generation_code,
+    struct ses_parser_result *result)
+{
+    enum ses_parser_error error;
+    size_t declared_length;
+    size_t offset = 8U;
+
+    error = ses_validate_page(page, page_length, 0x0aU, &declared_length,
+                              generation_code);
+    if (error != SES_PARSER_OK)
+        return error;
+
+    while (offset < declared_length) {
+        size_t descriptor_length;
+        bool has_element_index;
+        uint8_t protocol;
+
+        if (offset + 2U > declared_length)
+            return SES_PARSER_ERR_MALFORMED;
+        descriptor_length = (size_t)page[offset + 1U] + 2U;
+        if (descriptor_length < 2U ||
+            descriptor_length > declared_length - offset)
+            return SES_PARSER_ERR_MALFORMED;
+        has_element_index = (page[offset] & 0x10U) != 0U;
+        protocol = (uint8_t)(page[offset] & 0x0fU);
+        if (has_element_index && protocol == 0x06U &&
+            descriptor_length >= 16U) {
+            size_t element_index = page[offset + 3U];
+
+            for (size_t index = 0;
+                 index < result->expander_element_count; index++) {
+                struct ses_parser_expander_element *element =
+                    &result->expander_elements[index];
+
+                if (element->global_element_index != element_index)
+                    continue;
+                element->additional_status_valid = true;
+                element->phy_count = page[offset + 4U];
+                element->sas_address = ses_be64(page + offset + 8U);
+                break;
+            }
+        }
+        offset += descriptor_length;
+    }
+    return offset == declared_length ? SES_PARSER_OK :
+                                       SES_PARSER_ERR_MALFORMED;
 }
 
 enum ses_parser_error ses_parser_parse(
     struct ses_parser_result *result,
     const uint8_t *configuration_page, size_t configuration_length,
     const uint8_t *status_page, size_t status_length,
-    const uint8_t *descriptor_page, size_t descriptor_length)
+    const uint8_t *descriptor_page, size_t descriptor_length,
+    const uint8_t *additional_status_page,
+    size_t additional_status_length)
 {
     struct ses_type_header headers[SES_PARSER_MAX_TYPE_HEADERS];
     size_t header_count;
@@ -502,6 +619,9 @@ enum ses_parser_error ses_parser_parse(
         configuration_length == 0U || status_length == 0U)
         return SES_PARSER_ERR_ARGUMENT;
     if ((descriptor_page == NULL) != (descriptor_length == 0U))
+        return SES_PARSER_ERR_ARGUMENT;
+    if ((additional_status_page == NULL) !=
+        (additional_status_length == 0U))
         return SES_PARSER_ERR_ARGUMENT;
 
     memset(result, 0, sizeof(*result));
@@ -530,6 +650,14 @@ enum ses_parser_error ses_parser_parse(
         if (error != SES_PARSER_OK)
             return error;
         result->has_descriptor_page = true;
+    }
+    if (additional_status_page != NULL) {
+        error = ses_parse_additional_status(
+            additional_status_page, additional_status_length,
+            &result->additional_status_generation_code, result);
+        if (error != SES_PARSER_OK)
+            return error;
+        result->has_additional_status_page = true;
     }
 
     return SES_PARSER_OK;

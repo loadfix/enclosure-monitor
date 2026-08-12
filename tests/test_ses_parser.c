@@ -26,7 +26,9 @@ static bool test_live_fixture(void)
                              synthetic_status_page,
                              sizeof(synthetic_status_page),
                              synthetic_descriptor_page,
-                             sizeof(synthetic_descriptor_page));
+                             sizeof(synthetic_descriptor_page),
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page));
     if (error != SES_PARSER_OK) {
         fprintf(stderr, "%s: %s\n", __func__,
                 ses_parser_error_string(error));
@@ -52,6 +54,23 @@ static bool test_live_fixture(void)
     CHECK(result.aggregates.temperature_ok == 6);
     CHECK(result.aggregates.temperature_max == 45);
     CHECK(result.aggregates.fault_count == 1);
+    CHECK(result.has_additional_status_page);
+    CHECK(result.additional_status_generation_code == 1U);
+    CHECK(result.expander_element_count == 2U);
+    CHECK(strcmp(result.expander_elements[0].name, "SAS A") == 0);
+    CHECK(result.expander_elements[0].status_code ==
+          SES_ELEMENT_STATUS_OK);
+    CHECK(result.expander_elements[0].global_element_index == 12U);
+    CHECK(result.expander_elements[0].additional_status_valid);
+    CHECK(result.expander_elements[0].phy_count == 37U);
+    CHECK(result.expander_elements[0].sas_address ==
+          UINT64_C(0x50050cc11748d0ff));
+    CHECK(strcmp(result.expander_elements[1].name, "SAS B") == 0);
+    CHECK(result.expander_elements[1].status_code ==
+          SES_ELEMENT_STATUS_UNKNOWN);
+    CHECK(result.expander_elements[1].additional_status_valid);
+    CHECK(result.expander_elements[1].phy_count == 0U);
+    CHECK(result.expander_elements[1].sas_address == 0U);
 
     CHECK(strcmp(result.temperature_elements[0].descriptor, "Ambient") == 0);
     CHECK(strcmp(result.temperature_elements[0].name, "Ambient") == 0);
@@ -98,7 +117,8 @@ static bool test_without_descriptor_page(void)
     error = ses_parser_parse(&result, synthetic_configuration_page,
                              sizeof(synthetic_configuration_page),
                              synthetic_status_page,
-                             sizeof(synthetic_status_page), NULL, 0U);
+                             sizeof(synthetic_status_page), NULL, 0U,
+                             NULL, 0U);
     if (error != SES_PARSER_OK) {
         fprintf(stderr, "%s: %s\n", __func__,
                 ses_parser_error_string(error));
@@ -106,6 +126,7 @@ static bool test_without_descriptor_page(void)
     }
 
     CHECK(!result.has_descriptor_page);
+    CHECK(!result.has_additional_status_page);
     CHECK(!result.temperature_elements[0].has_descriptor);
     CHECK(result.temperature_elements[0].descriptor[0] == '\0');
     CHECK(strcmp(result.temperature_elements[0].name, "Temperature 1") == 0);
@@ -126,7 +147,9 @@ static bool test_truncated_pages(void)
                              synthetic_status_page,
                              sizeof(synthetic_status_page),
                              synthetic_descriptor_page,
-                             sizeof(synthetic_descriptor_page));
+                             sizeof(synthetic_descriptor_page),
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page));
     CHECK(error == SES_PARSER_ERR_TRUNCATED);
 
     error = ses_parser_parse(&result, synthetic_configuration_page,
@@ -134,7 +157,9 @@ static bool test_truncated_pages(void)
                              synthetic_status_page,
                              sizeof(synthetic_status_page) - 1U,
                              synthetic_descriptor_page,
-                             sizeof(synthetic_descriptor_page));
+                             sizeof(synthetic_descriptor_page),
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page));
     CHECK(error == SES_PARSER_ERR_TRUNCATED);
 
     error = ses_parser_parse(&result, synthetic_configuration_page,
@@ -142,7 +167,19 @@ static bool test_truncated_pages(void)
                              synthetic_status_page,
                              sizeof(synthetic_status_page),
                              synthetic_descriptor_page,
-                             sizeof(synthetic_descriptor_page) - 1U);
+                             sizeof(synthetic_descriptor_page) - 1U,
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page));
+    CHECK(error == SES_PARSER_ERR_TRUNCATED);
+
+    error = ses_parser_parse(&result, synthetic_configuration_page,
+                             sizeof(synthetic_configuration_page),
+                             synthetic_status_page,
+                             sizeof(synthetic_status_page),
+                             synthetic_descriptor_page,
+                             sizeof(synthetic_descriptor_page),
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page) - 1U);
     CHECK(error == SES_PARSER_ERR_TRUNCATED);
 
     return true;
@@ -152,6 +189,8 @@ static bool test_malformed_pages(void)
 {
     uint8_t malformed_status[sizeof(synthetic_status_page)];
     uint8_t malformed_descriptor[sizeof(synthetic_descriptor_page)];
+    uint8_t malformed_additional[
+        sizeof(synthetic_additional_status_page)];
     struct ses_parser_result result;
     enum ses_parser_error error;
 
@@ -164,7 +203,9 @@ static bool test_malformed_pages(void)
                              sizeof(synthetic_configuration_page),
                              malformed_status, sizeof(malformed_status),
                              synthetic_descriptor_page,
-                             sizeof(synthetic_descriptor_page));
+                             sizeof(synthetic_descriptor_page),
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page));
     CHECK(error == SES_PARSER_ERR_MALFORMED);
 
     memcpy(malformed_descriptor, synthetic_descriptor_page,
@@ -177,7 +218,22 @@ static bool test_malformed_pages(void)
                              synthetic_status_page,
                              sizeof(synthetic_status_page),
                              malformed_descriptor,
-                             sizeof(malformed_descriptor));
+                             sizeof(malformed_descriptor),
+                             synthetic_additional_status_page,
+                             sizeof(synthetic_additional_status_page));
+    CHECK(error == SES_PARSER_ERR_MALFORMED);
+
+    memcpy(malformed_additional, synthetic_additional_status_page,
+           sizeof(malformed_additional));
+    malformed_additional[9] = 0xff;
+    error = ses_parser_parse(&result, synthetic_configuration_page,
+                             sizeof(synthetic_configuration_page),
+                             synthetic_status_page,
+                             sizeof(synthetic_status_page),
+                             synthetic_descriptor_page,
+                             sizeof(synthetic_descriptor_page),
+                             malformed_additional,
+                             sizeof(malformed_additional));
     CHECK(error == SES_PARSER_ERR_MALFORMED);
 
     return true;

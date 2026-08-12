@@ -160,6 +160,19 @@ struct alert_state {
     char summary[256];
 };
 
+struct sas_module_info {
+    char name[FIELD_LEN];
+    char sysfs_name[FIELD_LEN];
+    char vendor[FIELD_LEN];
+    char product[FIELD_LEN];
+    char revision[FIELD_LEN];
+    char status[SES_PARSER_STATUS_NAME_LEN];
+    unsigned phy_count;
+    uint64_t sas_address;
+    bool additional_status_valid;
+    bool active_path;
+};
+
 struct enclosure_info {
     char vendor[FIELD_LEN];
     char product[FIELD_LEN];
@@ -190,6 +203,9 @@ struct enclosure_info {
     long hba_aer_nonfatal;
     long hba_aer_fatal;
     struct ses_parser_result ses;
+    size_t sas_module_count;
+    struct sas_module_info
+        sas_modules[SES_PARSER_MAX_EXPANDER_ELEMENTS];
     int psu_total;
     int psu_ok;
     int fan_total;
@@ -768,6 +784,124 @@ static void find_pci_physical_slot(const char *pci_address,
     closedir(directory);
 }
 
+static void read_sas_module_identities(const char *enclosure_path)
+{
+    struct sas_module_info identities[SES_PARSER_MAX_EXPANDER_ELEMENTS];
+    char enclosure_device[PATH_MAX];
+    char resolved[PATH_MAX];
+    char active_name[FIELD_LEN] = "";
+    char host_prefix[FIELD_LEN];
+    const char *host;
+    const char *active;
+    DIR *directory;
+    struct dirent *entry;
+    size_t identity_count = 0;
+    int host_number;
+
+    if (!append_path(enclosure_device, sizeof(enclosure_device),
+                     enclosure_path, "/device") ||
+        !realpath(enclosure_device, resolved))
+        return;
+    host = strstr(resolved, "/host");
+    if (!host || sscanf(host, "/host%d", &host_number) != 1)
+        return;
+    snprintf(host_prefix, sizeof(host_prefix), "expander-%d:", host_number);
+    active = strstr(resolved, "/expander-");
+    if (active) {
+        active++;
+        size_t length = strcspn(active, "/");
+
+        if (length < sizeof(active_name)) {
+            memcpy(active_name, active, length);
+            active_name[length] = '\0';
+        }
+    }
+
+    directory = opendir("/sys/class/sas_expander");
+    if (!directory)
+        return;
+    while ((entry = readdir(directory)) != NULL &&
+           identity_count < SES_PARSER_MAX_EXPANDER_ELEMENTS) {
+        struct sas_module_info *identity;
+        char base[PATH_MAX];
+
+        if (strncmp(entry->d_name, host_prefix, strlen(host_prefix)))
+            continue;
+        identity = &identities[identity_count++];
+        memset(identity, 0, sizeof(*identity));
+        copy_bounded_text(identity->sysfs_name,
+                          sizeof(identity->sysfs_name), entry->d_name);
+        identity->active_path = active_name[0] &&
+                                !strcmp(entry->d_name, active_name);
+        snprintf(base, sizeof(base), "/sys/class/sas_expander/%.200s",
+                 entry->d_name);
+        read_optional_text(base, "/vendor_id", identity->vendor,
+                           sizeof(identity->vendor));
+        read_optional_text(base, "/product_id", identity->product,
+                           sizeof(identity->product));
+        read_optional_text(base, "/product_rev", identity->revision,
+                           sizeof(identity->revision));
+    }
+    closedir(directory);
+
+    for (size_t i = 1; i < identity_count; i++) {
+        struct sas_module_info current = identities[i];
+        size_t position = i;
+
+        while (position > 0 &&
+               strcmp(identities[position - 1].sysfs_name,
+                      current.sysfs_name) > 0) {
+            identities[position] = identities[position - 1];
+            position--;
+        }
+        identities[position] = current;
+    }
+
+    enclosure_health.sas_module_count =
+        enclosure_health.ses.expander_element_count;
+    for (size_t i = 0; i < enclosure_health.sas_module_count; i++) {
+        const struct ses_parser_expander_element *source =
+            &enclosure_health.ses.expander_elements[i];
+        struct sas_module_info *module =
+            &enclosure_health.sas_modules[i];
+
+        copy_bounded_text(module->name, sizeof(module->name), source->name);
+        copy_bounded_text(module->status, sizeof(module->status),
+                          source->status_name);
+        module->phy_count = source->phy_count;
+        module->sas_address = source->sas_address;
+        module->additional_status_valid =
+            source->additional_status_valid;
+    }
+
+    bool identity_used[SES_PARSER_MAX_EXPANDER_ELEMENTS] = {false};
+    for (size_t i = 0; i < enclosure_health.sas_module_count; i++) {
+        struct sas_module_info *module =
+            &enclosure_health.sas_modules[i];
+        bool module_active = module->additional_status_valid &&
+                             module->phy_count > 0 &&
+                             module->sas_address != 0;
+
+        for (size_t j = 0; j < identity_count; j++) {
+            if (identity_used[j] ||
+                identities[j].active_path != module_active)
+                continue;
+            copy_bounded_text(module->sysfs_name,
+                              sizeof(module->sysfs_name),
+                              identities[j].sysfs_name);
+            copy_bounded_text(module->vendor, sizeof(module->vendor),
+                              identities[j].vendor);
+            copy_bounded_text(module->product, sizeof(module->product),
+                              identities[j].product);
+            copy_bounded_text(module->revision, sizeof(module->revision),
+                              identities[j].revision);
+            module->active_path = identities[j].active_path;
+            identity_used[j] = true;
+            break;
+        }
+    }
+}
+
 static void read_enclosure_health(const char *enclosure_path)
 {
     char generic_path[PATH_MAX];
@@ -779,6 +913,7 @@ static void read_enclosure_health(const char *enclosure_path)
     unsigned char configuration[4096];
     unsigned char status[4096];
     unsigned char element_descriptors[8192];
+    unsigned char additional_status[8192];
 
     memset(&enclosure_health, 0, sizeof(enclosure_health));
     enclosure_health.hba_pcie_current_width = -1;
@@ -828,12 +963,17 @@ static void read_enclosure_health(const char *enclosure_path)
         bool has_descriptors = ses_receive_page(
             descriptor, 0x07, element_descriptors,
             sizeof(element_descriptors));
+        bool has_additional_status = ses_receive_page(
+            descriptor, 0x0a, additional_status,
+            sizeof(additional_status));
         enum ses_parser_error parse_error = ses_parser_parse(
             &enclosure_health.ses,
             configuration, sizeof(configuration),
             status, sizeof(status),
             has_descriptors ? element_descriptors : NULL,
-            has_descriptors ? sizeof(element_descriptors) : 0);
+            has_descriptors ? sizeof(element_descriptors) : 0,
+            has_additional_status ? additional_status : NULL,
+            has_additional_status ? sizeof(additional_status) : 0);
 
         if (parse_error == SES_PARSER_OK) {
             const struct ses_parser_aggregates *aggregates =
@@ -869,6 +1009,7 @@ static void read_enclosure_health(const char *enclosure_path)
         }
     }
     close(descriptor);
+    read_sas_module_identities(enclosure_path);
 
     if (append_path(device_path, sizeof(device_path), enclosure_path,
                     "/device") &&
@@ -3422,7 +3563,43 @@ static void export_json(const char *enclosure_path,
     json_long(enclosure_health.hba_aer_nonfatal);
     printf(",\"hba_aer_fatal\":");
     json_long(enclosure_health.hba_aer_fatal);
-    printf(",\"psu_total\":%d,\"psu_ok\":%d,\"fan_total\":%d,"
+    printf(",\"sas_modules\":[");
+    for (size_t i = 0; i < enclosure_health.sas_module_count; i++) {
+        const struct sas_module_info *module =
+            &enclosure_health.sas_modules[i];
+        char sas_address[24] = "";
+
+        if (i)
+            putchar(',');
+        if (module->additional_status_valid)
+            snprintf(sas_address, sizeof(sas_address),
+                     "0x%016" PRIx64, module->sas_address);
+        printf("{\"name\":");
+        json_string(module->name);
+        printf(",\"linux_name\":");
+        json_string(module->sysfs_name);
+        printf(",\"vendor\":");
+        json_string(module->vendor);
+        printf(",\"product\":");
+        json_string(module->product);
+        printf(",\"revision\":");
+        json_string(module->revision);
+        printf(",\"status\":");
+        json_string(module->status);
+        printf(",\"active_path\":%s,\"phy_count\":",
+               module->active_path ? "true" : "false");
+        if (module->additional_status_valid)
+            printf("%u", module->phy_count);
+        else
+            printf("null");
+        printf(",\"sas_address\":");
+        if (module->additional_status_valid)
+            json_string(sas_address);
+        else
+            printf("null");
+        putchar('}');
+    }
+    printf("],\"psu_total\":%d,\"psu_ok\":%d,\"fan_total\":%d,"
            "\"fan_ok\":%d,\"fan_min_rpm\":%d,\"fan_max_rpm\":%d,"
            "\"temperature_max\":%d,\"voltage_min\":%.2f,"
            "\"voltage_max\":%.2f,\"current_min\":%.2f,"
@@ -3758,6 +3935,29 @@ static void render_hardware(void)
            optional_long_text(enclosure_health.hba_aer_fatal,
                               aer_fatal, sizeof(aer_fatal)));
     render_hba_trend();
+    for (size_t i = 0; i < enclosure_health.sas_module_count; i++) {
+        const struct sas_module_info *module =
+            &enclosure_health.sas_modules[i];
+        bool healthy = !strcmp(module->status, "OK");
+
+        printf("  SAS module %-2zu            %s %s, revision %s%s\n",
+               i + 1U,
+               module->vendor[0] ? module->vendor : "unknown",
+               module->product[0] ? module->product : "unknown",
+               module->revision[0] ? module->revision : "unavailable",
+               module->active_path ? " (active enclosure path)" : "");
+        printf("    %-22s %s%s%s",
+               module->sysfs_name[0] ? module->sysfs_name : module->name,
+               healthy ? "" : severity_color(SEV_WARN),
+               module->status[0] ? module->status : "Unknown",
+               healthy ? "" : color_reset());
+        if (module->additional_status_valid)
+            printf(", %u PHYs, SAS address 0x%016" PRIx64,
+                   module->phy_count, module->sas_address);
+        else
+            printf(", additional status unavailable");
+        putchar('\n');
+    }
     printf("  Power supplies           %d/%d healthy\n",
            enclosure_health.psu_ok, enclosure_health.psu_total);
     printf("  Fans                     %d/%d healthy, %d-%d RPM\n",
