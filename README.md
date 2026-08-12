@@ -121,7 +121,7 @@ Package installation intentionally does not enable or start the daemon.
 | `a` | Toggle the alert summary, hidden by default |
 | `l` | Toggle the selected bay's locate LED after confirmation |
 | `t` | Start a short or long SMART test after confirmation |
-| `h` | Toggle enclosure, sensor, expander, and HBA health |
+| `h` | Switch between the drive view and hardware-only view |
 | `e` | Toggle matching journal events from the last 24 hours |
 | `w` | Toggle the guided ZFS replacement workflow |
 | `f` | Toggle all drives or problems-only filtering |
@@ -159,6 +159,9 @@ show each target port, local and attached expander addresses, attached PHY,
 link rate and counters, plus background media-scan progress/count and power
 condition transitions. SAS details also include negotiated link rate, invalid
 DWORDs, disparity errors, synchronization losses, and PHY resets.
+Hardware mode hides the drive cards and all drive-related panels so the full
+hardware inventory has the terminal to itself. Press `h` again to restore the
+drive view without changing its selection, filters, or panel visibility.
 HBA width, reset, and PCIe AER samples are retained in
 `/var/lib/enclosure-monitor/hba-history.csv`; the panel shows 24-hour deltas.
 

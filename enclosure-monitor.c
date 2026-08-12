@@ -4500,11 +4500,21 @@ static void render(const char *enclosure_path, const struct slot *slots,
     if (use_color)
         printf("\033[H\033[2J");
     printf("Disk Enclosure Monitor  %s\n", timestamp);
-    printf("Enclosure: %s  Slots: %d  Refresh: %ds  "
-           "[arrows] select  [i] bay  [d] details  [e] events\n"
-           "[a] alerts  [l] locate  [t] test  [h] hardware  [w] replace  "
-           "[f] filter  [s] sort  [n] enclosure  [r] refresh  [q] quit\n",
+    printf("Enclosure: %s  Slots: %d  Refresh: %ds\n",
            enclosure_path, count, refresh_seconds);
+    if (show_hardware_panel) {
+        printf("[h] drive view  [n] enclosure  [r] refresh  [q] quit\n"
+               "View: hardware only\n\n");
+        if (runtime_warning[0])
+            printf("%sWarning: %s%s\n\n", severity_color(SEV_WARN),
+                   runtime_warning, color_reset());
+        render_hardware();
+        fflush(stdout);
+        return;
+    }
+    printf("[arrows] select  [i] bay  [d] details  [e] events\n"
+           "[a] alerts  [l] locate  [t] test  [h] hardware  [w] replace  "
+           "[f] filter  [s] sort  [n] enclosure  [r] refresh  [q] quit\n");
     printf("View: %s, sort=%s, selected=%s, details=%s, events=%s, "
            "alerts=%s\n\n",
            filter_problems ? "problems only" : "all drives",
@@ -4532,7 +4542,6 @@ static void render(const char *enclosure_path, const struct slot *slots,
         render_alerts(slots, count);
     if (show_drive_details)
         render_drive_details(slots, count, selected_bay);
-    render_hardware();
     fflush(stdout);
 }
 
@@ -5277,6 +5286,15 @@ int main(int argc, char **argv)
                 }
                 if (key == 'r' || key == 'R')
                     break;
+                if (key == 'h' || key == 'H') {
+                    show_hardware_panel = !show_hardware_panel;
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                    continue;
+                }
+                if (show_hardware_panel &&
+                    key != 'n' && key != 'N')
+                    continue;
                 if (key == 27) {
                     int delta = read_arrow_delta();
 
@@ -5330,11 +5348,6 @@ int main(int argc, char **argv)
                 }
                 if (key == 'f' || key == 'F') {
                     filter_problems = !filter_problems;
-                    render(enclosure_path, slots, count, refresh_seconds,
-                           selected_bay);
-                }
-                if (key == 'h' || key == 'H') {
-                    show_hardware_panel = !show_hardware_panel;
                     render(enclosure_path, slots, count, refresh_seconds,
                            selected_bay);
                 }
