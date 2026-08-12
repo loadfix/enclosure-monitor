@@ -151,6 +151,28 @@ struct enclosure_info {
     char hba_model[FIELD_LEN];
     char hba_firmware[FIELD_LEN];
     char hba_bios[FIELD_LEN];
+    char hba_chip[FIELD_LEN];
+    char hba_driver[FIELD_LEN];
+    char hba_driver_version[FIELD_LEN];
+    char hba_mode[FIELD_LEN];
+    char hba_sas_address[FIELD_LEN];
+    char hba_pci_address[FIELD_LEN];
+    char hba_pci_id[FIELD_LEN];
+    char hba_pci_subsystem_id[FIELD_LEN];
+    char hba_physical_slot[FIELD_LEN];
+    char hba_pcie_current_speed[FIELD_LEN];
+    char hba_pcie_max_speed[FIELD_LEN];
+    long hba_pcie_current_width;
+    long hba_pcie_max_width;
+    long hba_queue_depth;
+    long hba_max_queue_depth;
+    long hba_reply_queues;
+    long hba_resets;
+    long hba_host_busy;
+    long hba_recovery;
+    long hba_aer_correctable;
+    long hba_aer_nonfatal;
+    long hba_aer_fatal;
     int psu_total;
     int psu_ok;
     int fan_total;
@@ -627,6 +649,96 @@ static bool ses_status_is_fault(unsigned status)
     return status == 2 || status == 3 || status == 4;
 }
 
+static void read_optional_text(const char *base, const char *name,
+                               char *destination, size_t destination_size)
+{
+    char path[PATH_MAX];
+
+    if (append_path(path, sizeof(path), base, name))
+        read_text_file(path, destination, destination_size);
+}
+
+static void copy_bounded_text(char *destination, size_t destination_size,
+                              const char *source)
+{
+    size_t length;
+
+    if (!destination_size)
+        return;
+    length = strlen(source);
+    if (length >= destination_size)
+        length = destination_size - 1;
+    memcpy(destination, source, length);
+    destination[length] = '\0';
+}
+
+static void read_optional_long(const char *base, const char *name, long *value)
+{
+    char text[64] = "";
+
+    read_optional_text(base, name, text, sizeof(text));
+    if (text[0]) {
+        char *end;
+        long parsed;
+
+        errno = 0;
+        parsed = strtol(text, &end, 10);
+        if (!errno && end != text && !*end)
+            *value = parsed;
+    }
+}
+
+static void read_named_counter(const char *base, const char *name,
+                               const char *wanted, long *value)
+{
+    char path[PATH_MAX];
+    FILE *file;
+    char line[256];
+
+    if (!append_path(path, sizeof(path), base, name))
+        return;
+    file = fopen(path, "r");
+    if (!file)
+        return;
+    while (fgets(line, sizeof(line), file)) {
+        char label[128];
+        long parsed;
+
+        if (sscanf(line, "%127s %ld", label, &parsed) == 2 &&
+            !strcmp(label, wanted)) {
+            *value = parsed;
+            break;
+        }
+    }
+    fclose(file);
+}
+
+static void find_pci_physical_slot(const char *pci_address,
+                                   char *destination,
+                                   size_t destination_size)
+{
+    DIR *directory = opendir("/sys/bus/pci/slots");
+    struct dirent *entry;
+
+    if (!directory)
+        return;
+    while ((entry = readdir(directory)) != NULL) {
+        char base[PATH_MAX];
+        char address[FIELD_LEN] = "";
+
+        if (entry->d_name[0] == '.')
+            continue;
+        snprintf(base, sizeof(base), "/sys/bus/pci/slots/%.200s",
+                 entry->d_name);
+        read_optional_text(base, "/address", address, sizeof(address));
+        if (address[0] && !strncmp(pci_address, address, strlen(address))) {
+            copy_bounded_text(destination, destination_size, entry->d_name);
+            break;
+        }
+    }
+    closedir(directory);
+}
+
 static void read_enclosure_health(const char *enclosure_path)
 {
     char generic_path[PATH_MAX];
@@ -639,6 +751,17 @@ static void read_enclosure_health(const char *enclosure_path)
     unsigned char status[4096];
 
     memset(&enclosure_health, 0, sizeof(enclosure_health));
+    enclosure_health.hba_pcie_current_width = -1;
+    enclosure_health.hba_pcie_max_width = -1;
+    enclosure_health.hba_queue_depth = -1;
+    enclosure_health.hba_max_queue_depth = -1;
+    enclosure_health.hba_reply_queues = -1;
+    enclosure_health.hba_resets = -1;
+    enclosure_health.hba_host_busy = -1;
+    enclosure_health.hba_recovery = -1;
+    enclosure_health.hba_aer_correctable = -1;
+    enclosure_health.hba_aer_nonfatal = -1;
+    enclosure_health.hba_aer_fatal = -1;
     if (!append_path(generic_path, sizeof(generic_path), enclosure_path,
                      "/device/scsi_generic"))
         return;
@@ -790,6 +913,7 @@ static void read_enclosure_health(const char *enclosure_path)
         char *host = strstr(resolved, "/host");
         if (host) {
             char base[PATH_MAX];
+            char pci_path[PATH_MAX];
             char value[FIELD_LEN];
             int host_number = atoi(host + 5);
 
@@ -810,6 +934,112 @@ static void read_enclosure_health(const char *enclosure_path)
                 read_text_file(device_path, value, sizeof(value)))
                 snprintf(enclosure_health.hba_bios,
                          sizeof(enclosure_health.hba_bios), "%s", value);
+            read_optional_text(base, "/version_product",
+                               enclosure_health.hba_chip,
+                               sizeof(enclosure_health.hba_chip));
+            read_optional_text(base, "/active_mode",
+                               enclosure_health.hba_mode,
+                               sizeof(enclosure_health.hba_mode));
+            read_optional_text(base, "/host_sas_address",
+                               enclosure_health.hba_sas_address,
+                               sizeof(enclosure_health.hba_sas_address));
+            read_optional_long(base, "/can_queue",
+                               &enclosure_health.hba_queue_depth);
+            read_optional_long(base, "/fw_queue_depth",
+                               &enclosure_health.hba_max_queue_depth);
+            read_optional_long(base, "/reply_queue_count",
+                               &enclosure_health.hba_reply_queues);
+            read_optional_long(base, "/ioc_reset_count",
+                               &enclosure_health.hba_resets);
+            read_optional_long(base, "/host_busy",
+                               &enclosure_health.hba_host_busy);
+
+            if (append_path(device_path, sizeof(device_path), base,
+                            "/device/..") &&
+                realpath(device_path, pci_path)) {
+                const char *name = strrchr(pci_path, '/');
+                char vendor[32] = "";
+                char device[32] = "";
+                char subsystem_vendor[32] = "";
+                char subsystem_device[32] = "";
+                char driver_path[PATH_MAX];
+
+                copy_bounded_text(enclosure_health.hba_pci_address,
+                                  sizeof(enclosure_health.hba_pci_address),
+                                  name ? name + 1 : pci_path);
+                read_optional_text(pci_path, "/vendor", vendor,
+                                   sizeof(vendor));
+                read_optional_text(pci_path, "/device", device,
+                                   sizeof(device));
+                read_optional_text(pci_path, "/subsystem_vendor",
+                                   subsystem_vendor,
+                                   sizeof(subsystem_vendor));
+                read_optional_text(pci_path, "/subsystem_device",
+                                   subsystem_device,
+                                   sizeof(subsystem_device));
+                if (vendor[0] && device[0])
+                    snprintf(enclosure_health.hba_pci_id,
+                             sizeof(enclosure_health.hba_pci_id), "%s:%s",
+                             !strncmp(vendor, "0x", 2) ? vendor + 2 : vendor,
+                             !strncmp(device, "0x", 2) ?
+                                 device + 2 : device);
+                if (subsystem_vendor[0] && subsystem_device[0])
+                    snprintf(enclosure_health.hba_pci_subsystem_id,
+                             sizeof(enclosure_health.hba_pci_subsystem_id),
+                             "%s:%s",
+                             !strncmp(subsystem_vendor, "0x", 2) ?
+                                 subsystem_vendor + 2 : subsystem_vendor,
+                             !strncmp(subsystem_device, "0x", 2) ?
+                                 subsystem_device + 2 : subsystem_device);
+                read_optional_text(pci_path, "/current_link_speed",
+                                   enclosure_health.hba_pcie_current_speed,
+                                   sizeof(enclosure_health.
+                                              hba_pcie_current_speed));
+                read_optional_text(pci_path, "/max_link_speed",
+                                   enclosure_health.hba_pcie_max_speed,
+                                   sizeof(enclosure_health.
+                                              hba_pcie_max_speed));
+                read_optional_long(pci_path, "/current_link_width",
+                                   &enclosure_health.
+                                        hba_pcie_current_width);
+                read_optional_long(pci_path, "/max_link_width",
+                                   &enclosure_health.hba_pcie_max_width);
+                read_named_counter(pci_path, "/aer_dev_correctable",
+                                   "TOTAL_ERR_COR",
+                                   &enclosure_health.hba_aer_correctable);
+                read_named_counter(pci_path, "/aer_dev_nonfatal",
+                                   "TOTAL_ERR_NONFATAL",
+                                   &enclosure_health.hba_aer_nonfatal);
+                read_named_counter(pci_path, "/aer_dev_fatal",
+                                   "TOTAL_ERR_FATAL",
+                                   &enclosure_health.hba_aer_fatal);
+                find_pci_physical_slot(
+                    enclosure_health.hba_pci_address,
+                    enclosure_health.hba_physical_slot,
+                    sizeof(enclosure_health.hba_physical_slot));
+                if (append_path(driver_path, sizeof(driver_path), pci_path,
+                                "/driver") &&
+                    realpath(driver_path, resolved)) {
+                    const char *driver = strrchr(resolved, '/');
+                    char module[PATH_MAX];
+
+                    copy_bounded_text(enclosure_health.hba_driver,
+                                      sizeof(enclosure_health.hba_driver),
+                                      driver ? driver + 1 : resolved);
+                    snprintf(module, sizeof(module),
+                             "/sys/module/%.100s",
+                             enclosure_health.hba_driver);
+                    read_optional_text(
+                        module, "/version",
+                        enclosure_health.hba_driver_version,
+                        sizeof(enclosure_health.hba_driver_version));
+                    snprintf(device_path, sizeof(device_path),
+                             "/sys/kernel/debug/%.100s/scsi_host%d",
+                             enclosure_health.hba_driver, host_number);
+                    read_optional_long(device_path, "/host_recovery",
+                                       &enclosure_health.hba_recovery);
+                }
+            }
         }
     }
 }
@@ -2778,6 +3008,14 @@ static void json_u64(uint64_t value)
         printf("%" PRIu64, value);
 }
 
+static void json_long(long value)
+{
+    if (value < 0)
+        printf("null");
+    else
+        printf("%ld", value);
+}
+
 static void export_json(const char *enclosure_path,
                         const struct slot *slots, int count)
 {
@@ -2795,6 +3033,55 @@ static void export_json(const char *enclosure_path,
     json_string(enclosure_health.hba_firmware);
     printf(",\"hba_bios\":");
     json_string(enclosure_health.hba_bios);
+    printf(",\"hba_chip\":");
+    json_string(enclosure_health.hba_chip);
+    printf(",\"hba_driver\":");
+    json_string(enclosure_health.hba_driver);
+    printf(",\"hba_driver_version\":");
+    json_string(enclosure_health.hba_driver_version);
+    printf(",\"hba_mode\":");
+    json_string(enclosure_health.hba_mode);
+    printf(",\"hba_sas_address\":");
+    json_string(enclosure_health.hba_sas_address);
+    printf(",\"hba_pci_address\":");
+    json_string(enclosure_health.hba_pci_address);
+    printf(",\"hba_pci_id\":");
+    json_string(enclosure_health.hba_pci_id);
+    printf(",\"hba_pci_subsystem_id\":");
+    json_string(enclosure_health.hba_pci_subsystem_id);
+    printf(",\"hba_physical_slot\":");
+    json_string(enclosure_health.hba_physical_slot);
+    printf(",\"hba_pcie_current_speed\":");
+    json_string(enclosure_health.hba_pcie_current_speed);
+    printf(",\"hba_pcie_max_speed\":");
+    json_string(enclosure_health.hba_pcie_max_speed);
+    printf(",\"hba_pcie_current_width\":");
+    json_long(enclosure_health.hba_pcie_current_width);
+    printf(",\"hba_pcie_max_width\":");
+    json_long(enclosure_health.hba_pcie_max_width);
+    printf(",\"hba_pcie_width_downgraded\":%s",
+           enclosure_health.hba_pcie_current_width > 0 &&
+                   enclosure_health.hba_pcie_max_width >
+                       enclosure_health.hba_pcie_current_width ?
+               "true" : "false");
+    printf(",\"hba_queue_depth\":");
+    json_long(enclosure_health.hba_queue_depth);
+    printf(",\"hba_max_queue_depth\":");
+    json_long(enclosure_health.hba_max_queue_depth);
+    printf(",\"hba_reply_queues\":");
+    json_long(enclosure_health.hba_reply_queues);
+    printf(",\"hba_resets\":");
+    json_long(enclosure_health.hba_resets);
+    printf(",\"hba_host_busy\":");
+    json_long(enclosure_health.hba_host_busy);
+    printf(",\"hba_recovery\":");
+    json_long(enclosure_health.hba_recovery);
+    printf(",\"hba_aer_correctable\":");
+    json_long(enclosure_health.hba_aer_correctable);
+    printf(",\"hba_aer_nonfatal\":");
+    json_long(enclosure_health.hba_aer_nonfatal);
+    printf(",\"hba_aer_fatal\":");
+    json_long(enclosure_health.hba_aer_fatal);
     printf(",\"psu_total\":%d,\"psu_ok\":%d,\"fan_total\":%d,"
            "\"fan_ok\":%d,\"fan_min_rpm\":%d,\"fan_max_rpm\":%d,"
            "\"temperature_max\":%d,\"voltage_min\":%.2f,"
@@ -2955,8 +3242,20 @@ static void export_csv(const struct slot *slots, int count)
     }
 }
 
+static const char *optional_long_text(long value, char *buffer, size_t size)
+{
+    if (value < 0)
+        return "unavailable";
+    snprintf(buffer, size, "%ld", value);
+    return buffer;
+}
+
 static void render_hardware(void)
 {
+    char queue_depth[32], max_queue_depth[32], reply_queues[32];
+    char host_busy[32], resets[32], recovery[32];
+    char aer_correctable[32], aer_nonfatal[32], aer_fatal[32];
+
     if (!show_hardware_panel)
         return;
     printf("\nHardware and enclosure health:\n");
@@ -2972,6 +3271,68 @@ static void render_hardware(void)
                enclosure_health.hba_firmware : "unavailable",
            enclosure_health.hba_bios[0] ? enclosure_health.hba_bios :
                                           "unavailable");
+    printf("  HBA controller           %s, SAS address %s, mode %s\n",
+           enclosure_health.hba_chip[0] ? enclosure_health.hba_chip :
+                                          "unavailable",
+           enclosure_health.hba_sas_address[0] ?
+               enclosure_health.hba_sas_address : "unavailable",
+           enclosure_health.hba_mode[0] ? enclosure_health.hba_mode :
+                                          "unavailable");
+    printf("  HBA driver               %s %s\n",
+           enclosure_health.hba_driver[0] ? enclosure_health.hba_driver :
+                                            "unavailable",
+           enclosure_health.hba_driver_version[0] ?
+               enclosure_health.hba_driver_version : "");
+    printf("  HBA PCI                  %s, slot %s, device %s, subsystem %s\n",
+           enclosure_health.hba_pci_address[0] ?
+               enclosure_health.hba_pci_address : "unavailable",
+           enclosure_health.hba_physical_slot[0] ?
+               enclosure_health.hba_physical_slot : "unavailable",
+           enclosure_health.hba_pci_id[0] ?
+               enclosure_health.hba_pci_id : "unavailable",
+           enclosure_health.hba_pci_subsystem_id[0] ?
+               enclosure_health.hba_pci_subsystem_id : "unavailable");
+    if (enclosure_health.hba_pcie_current_speed[0] &&
+        enclosure_health.hba_pcie_max_speed[0] &&
+        enclosure_health.hba_pcie_current_width > 0 &&
+        enclosure_health.hba_pcie_max_width > 0) {
+        bool downgraded =
+            enclosure_health.hba_pcie_max_width >
+            enclosure_health.hba_pcie_current_width;
+
+        printf("  HBA PCIe link            %s x%ld (maximum %s x%ld)%s%s%s\n",
+               enclosure_health.hba_pcie_current_speed,
+               enclosure_health.hba_pcie_current_width,
+               enclosure_health.hba_pcie_max_speed,
+               enclosure_health.hba_pcie_max_width,
+               downgraded ? severity_color(SEV_WARN) : "",
+               downgraded ? " WIDTH DOWNGRADED" : "",
+               downgraded ? color_reset() : "");
+    } else {
+        printf("  HBA PCIe link            unavailable\n");
+    }
+    printf("  HBA queues               depth %s/%s, reply queues %s, "
+           "busy %s\n",
+           optional_long_text(enclosure_health.hba_queue_depth,
+                              queue_depth, sizeof(queue_depth)),
+           optional_long_text(enclosure_health.hba_max_queue_depth,
+                              max_queue_depth, sizeof(max_queue_depth)),
+           optional_long_text(enclosure_health.hba_reply_queues,
+                              reply_queues, sizeof(reply_queues)),
+           optional_long_text(enclosure_health.hba_host_busy,
+                              host_busy, sizeof(host_busy)));
+    printf("  HBA health               resets %s, recovery %s, "
+           "PCIe AER C/N/F %s/%s/%s\n",
+           optional_long_text(enclosure_health.hba_resets,
+                              resets, sizeof(resets)),
+           optional_long_text(enclosure_health.hba_recovery,
+                              recovery, sizeof(recovery)),
+           optional_long_text(enclosure_health.hba_aer_correctable,
+                              aer_correctable, sizeof(aer_correctable)),
+           optional_long_text(enclosure_health.hba_aer_nonfatal,
+                              aer_nonfatal, sizeof(aer_nonfatal)),
+           optional_long_text(enclosure_health.hba_aer_fatal,
+                              aer_fatal, sizeof(aer_fatal)));
     printf("  Power supplies           %d/%d healthy\n",
            enclosure_health.psu_ok, enclosure_health.psu_total);
     printf("  Fans                     %d/%d healthy, %d-%d RPM\n",

@@ -126,10 +126,13 @@ rotation rate, provisioning, workload statistics, temperature limits and
 retained peaks, and self-test history. Firmware revisions are compared across
 matching drive models and mismatches appear as alerts.
 
-The hardware panel reports enclosure/expander and HBA firmware, power-supply
-and fan health, fan speeds, enclosure temperatures, voltage/current ranges,
-and component fault counts. SAS details also include negotiated link rate,
-invalid DWORDs, disparity errors, synchronization losses, and PHY resets.
+The hardware panel reports enclosure/expander and HBA firmware, HBA chip and
+driver identity, SAS address, PCI location and IDs, negotiated and maximum
+PCIe link width/speed, queue resources, controller resets/recovery, PCIe AER
+counters, power-supply and fan health, fan speeds, enclosure temperatures,
+voltage/current ranges, and component fault counts. A reduced PCIe link width
+is shown explicitly. SAS details also include negotiated link rate, invalid
+DWORDs, disparity errors, synchronization losses, and PHY resets.
 
 ## History and alerts
 
