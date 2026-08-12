@@ -222,6 +222,8 @@ static bool termios_changed;
 static bool use_color;
 static char runtime_warning[256];
 static char detail_events[8192];
+static bool show_drive_details;
+static bool show_detail_events;
 static bool show_replacement_workflow;
 static bool filter_problems;
 static int sort_mode;
@@ -2159,7 +2161,7 @@ static void render_drive_details(const struct slot *slots, int count, int bay)
                    slot->crc_errors == 1 ? "" : "s");
         printf(".\n");
     }
-    if (detail_events[0])
+    if (show_detail_events && detail_events[0])
         printf("\nRecent events for Bay %02d:\n%s", bay, detail_events);
     if (show_replacement_workflow) {
         printf("\nReplacement workflow for Bay %02d:\n", bay);
@@ -3366,14 +3368,16 @@ static void render(const char *enclosure_path, const struct slot *slots,
         printf("\033[H\033[2J");
     printf("Disk Enclosure Monitor  %s\n", timestamp);
     printf("Enclosure: %s  Slots: %d  Refresh: %ds  "
-           "[arrows] select  [i] info  [l] locate  [t] test\n"
-           "[h] hardware  [e] events  [w] replace  [f] filter  [s] sort  "
-           "[n] enclosure  [r] refresh  [q] quit\n",
+           "[arrows] select  [i] bay  [d] details  [e] events\n"
+           "[l] locate  [t] test  [h] hardware  [w] replace  [f] filter  "
+           "[s] sort  [n] enclosure  [r] refresh  [q] quit\n",
            enclosure_path, count, refresh_seconds);
-    printf("View: %s, sort=%s, selected=%s\n\n",
+    printf("View: %s, sort=%s, selected=%s, details=%s, events=%s\n\n",
            filter_problems ? "problems only" : "all drives",
            sort_mode == 1 ? "severity" : sort_mode == 2 ? "temperature" : "bay",
-           selected_bay > 0 ? "drive details below" : "none");
+           selected_bay > 0 ? "yes" : "none",
+           show_drive_details ? "shown" : "hidden",
+           show_drive_details && show_detail_events ? "shown" : "hidden");
     if (runtime_warning[0])
         printf("%sWarning: %s%s\n\n", severity_color(SEV_WARN),
                runtime_warning, color_reset());
@@ -3390,7 +3394,8 @@ static void render(const char *enclosure_path, const struct slot *slots,
     else
         render_list(slots, count);
     render_alerts(slots, count);
-    render_drive_details(slots, count, selected_bay);
+    if (show_drive_details)
+        render_drive_details(slots, count, selected_bay);
     render_hardware();
     fflush(stdout);
 }
@@ -4103,6 +4108,8 @@ int main(int argc, char **argv)
                                 selected_bay = count;
                         }
                         detail_events[0] = '\0';
+                        show_detail_events = false;
+                        show_drive_details = true;
                         show_replacement_workflow = false;
                         render(enclosure_path, slots, count, refresh_seconds,
                                selected_bay);
@@ -4115,10 +4122,21 @@ int main(int argc, char **argv)
                     if (bay > 0) {
                         selected_bay = bay;
                         detail_events[0] = '\0';
+                        show_detail_events = false;
+                        show_drive_details = true;
                         show_replacement_workflow = false;
                     }
                     if (resize_requested)
                         resize_requested = 0;
+                    render(enclosure_path, slots, count, refresh_seconds,
+                           selected_bay);
+                }
+                if (key == 'd' || key == 'D') {
+                    if (selected_bay > 0)
+                        show_drive_details = !show_drive_details;
+                    else
+                        snprintf(runtime_warning, sizeof(runtime_warning),
+                                 "Select a bay before showing drive details");
                     render(enclosure_path, slots, count, refresh_seconds,
                            selected_bay);
                 }
@@ -4143,6 +4161,8 @@ int main(int argc, char **argv)
 
                     if (selected_bay <= 0)
                         selected_bay = prompt_for_bay(count);
+                    if (selected_bay > 0)
+                        show_drive_details = true;
                     selected = find_bay(slots, count, selected_bay);
                     if (selected && selected->device[0]) {
                         if (key == 'l' || key == 'L')
@@ -4160,11 +4180,16 @@ int main(int argc, char **argv)
                     const struct slot *selected =
                         find_bay(slots, count, selected_bay);
 
-                    if (selected && selected->device[0])
+                    if (show_detail_events) {
+                        show_detail_events = false;
+                    } else if (selected && selected->device[0]) {
                         load_recent_events(selected);
-                    else
+                        show_detail_events = true;
+                        show_drive_details = true;
+                    } else {
                         snprintf(runtime_warning, sizeof(runtime_warning),
                                  "Select an occupied bay to view events");
+                    }
                     render(enclosure_path, slots, count, refresh_seconds,
                            selected_bay);
                 }
@@ -4175,6 +4200,8 @@ int main(int argc, char **argv)
                     else
                         snprintf(runtime_warning, sizeof(runtime_warning),
                                  "Select a bay to view replacement steps");
+                    if (selected_bay > 0)
+                        show_drive_details = true;
                     render(enclosure_path, slots, count, refresh_seconds,
                            selected_bay);
                 }
@@ -4186,6 +4213,8 @@ int main(int argc, char **argv)
                                  enclosure_paths[enclosure_index]);
                         selected_bay = 0;
                         detail_events[0] = '\0';
+                        show_detail_events = false;
+                        show_drive_details = false;
                         show_replacement_workflow = false;
                         break;
                     } else {

@@ -105,10 +105,11 @@ Package installation intentionally does not enable or start the daemon.
 |---|---|
 | Arrow keys | Select a bay and show its details |
 | `i` | Select a bay by number |
+| `d` | Toggle the selected drive's details |
 | `l` | Toggle the selected bay's locate LED after confirmation |
 | `t` | Start a short or long SMART test after confirmation |
 | `h` | Toggle enclosure, sensor, expander, and HBA health |
-| `e` | Load matching journal events from the last 24 hours |
+| `e` | Toggle matching journal events from the last 24 hours |
 | `w` | Toggle the guided ZFS replacement workflow |
 | `f` | Toggle all drives or problems-only filtering |
 | `s` | Sort by bay, severity, or temperature |
