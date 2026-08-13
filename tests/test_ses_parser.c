@@ -368,11 +368,61 @@ static bool test_helper_lookups(void)
     return true;
 }
 
+static bool test_merge_sas_connectors(void)
+{
+    struct ses_parser_result destination = {0};
+    struct ses_parser_result source = {0};
+    struct ses_parser_component_element *element;
+
+    destination.component_element_count = 2U;
+    element = &destination.component_elements[0];
+    element->element_type = SES_COMPONENT_SAS_CONNECTOR;
+    element->element_index = 0U;
+    element->ordinal = 0U;
+    element->status_code = SES_ELEMENT_STATUS_OK;
+    element->installed = true;
+    strcpy(element->status_name, "OK");
+    element = &destination.component_elements[1];
+    element->element_type = SES_COMPONENT_SAS_CONNECTOR;
+    element->element_index = 1U;
+    element->ordinal = 1U;
+    element->status_code = SES_ELEMENT_STATUS_NOT_INSTALLED;
+    strcpy(element->status_name, "Not installed");
+
+    source.component_element_count = 2U;
+    element = &source.component_elements[0];
+    element->element_type = SES_COMPONENT_SAS_CONNECTOR;
+    element->element_index = 0U;
+    element->installed = false;
+    element = &source.component_elements[1];
+    element->element_type = SES_COMPONENT_SAS_CONNECTOR;
+    element->element_index = 1U;
+    element->status_code = SES_ELEMENT_STATUS_NONCRITICAL;
+    element->installed = true;
+    element->is_fault = true;
+    element->connector_type = 0x04U;
+    element->connector_physical_link = 0xffU;
+    strcpy(element->status_name, "Noncritical");
+    strcpy(element->descriptor, "WN=500605B008917990;");
+
+    CHECK(ses_parser_merge_sas_connectors(&destination, &source) == 1U);
+    element = &destination.component_elements[1];
+    CHECK(element->installed);
+    CHECK(element->is_fault);
+    CHECK(element->ordinal == 1U);
+    CHECK(element->connector_type == 0x04U);
+    CHECK(strcmp(element->descriptor, "WN=500605B008917990;") == 0);
+    CHECK(destination.aggregates.fault_count == 1);
+    CHECK(ses_parser_merge_sas_connectors(&destination, &source) == 0U);
+    CHECK(destination.aggregates.fault_count == 1);
+    return true;
+}
+
 int main(void)
 {
     if (!test_live_fixture() || !test_without_descriptor_page() ||
         !test_truncated_pages() || !test_malformed_pages() ||
-        !test_component_elements() ||
+        !test_component_elements() || !test_merge_sas_connectors() ||
         !test_helper_lookups())
         return 1;
     puts("test_ses_parser: ok");

@@ -698,6 +698,32 @@ static bool ses_receive_page(int descriptor, unsigned page,
            data[0] == page;
 }
 
+static int open_enclosure_generic(const char *enclosure_path)
+{
+    char generic_path[PATH_MAX];
+    char device_path[PATH_MAX];
+    DIR *directory;
+    struct dirent *entry;
+    int descriptor = -1;
+
+    if (!append_path(generic_path, sizeof(generic_path), enclosure_path,
+                     "/device/scsi_generic"))
+        return -1;
+    directory = opendir(generic_path);
+    if (!directory)
+        return -1;
+    while ((entry = readdir(directory)) != NULL) {
+        if (entry->d_name[0] == '.')
+            continue;
+        snprintf(device_path, sizeof(device_path), "/dev/%.240s",
+                 entry->d_name);
+        descriptor = open(device_path, O_RDONLY | O_NONBLOCK);
+        break;
+    }
+    closedir(directory);
+    return descriptor;
+}
+
 static void copy_inquiry_field(char *destination, size_t destination_size,
                                const unsigned char *source, size_t length)
 {
@@ -916,14 +942,82 @@ static void read_sas_module_identities(const char *enclosure_path)
     }
 }
 
-static void read_enclosure_health(const char *enclosure_path)
+static void merge_peer_sas_connectors(const char *enclosure_path)
 {
-    char generic_path[PATH_MAX];
-    char device_path[PATH_MAX];
-    char resolved[PATH_MAX];
+    char current_path[PATH_MAX];
+    const char *current_host;
+    int current_host_number;
     DIR *directory;
     struct dirent *entry;
-    int descriptor = -1;
+
+    if (!realpath(enclosure_path, current_path) ||
+        (current_host = strstr(current_path, "/host")) == NULL ||
+        sscanf(current_host, "/host%d", &current_host_number) != 1)
+        return;
+    directory = opendir("/sys/class/enclosure");
+    if (!directory)
+        return;
+
+    while ((entry = readdir(directory)) != NULL) {
+        char candidate_path[PATH_MAX];
+        char resolved_path[PATH_MAX];
+        const char *candidate_host;
+        int candidate_host_number;
+        unsigned char configuration[4096];
+        unsigned char status[4096];
+        unsigned char descriptors[8192];
+        struct ses_parser_result peer;
+        enum ses_parser_error parse_error;
+        bool has_descriptors;
+        int descriptor;
+
+        if (entry->d_name[0] == '.')
+            continue;
+        snprintf(candidate_path, sizeof(candidate_path),
+                 "/sys/class/enclosure/%.200s", entry->d_name);
+        if (!realpath(candidate_path, resolved_path) ||
+            !strcmp(current_path, resolved_path) ||
+            (candidate_host = strstr(resolved_path, "/host")) == NULL ||
+            sscanf(candidate_host, "/host%d", &candidate_host_number) != 1 ||
+            candidate_host_number != current_host_number)
+            continue;
+
+        descriptor = open_enclosure_generic(candidate_path);
+        if (descriptor < 0)
+            continue;
+        if (!ses_receive_page(descriptor, 0x01, configuration,
+                              sizeof(configuration)) ||
+            !ses_receive_page(descriptor, 0x02, status, sizeof(status))) {
+            close(descriptor);
+            continue;
+        }
+        has_descriptors = ses_receive_page(
+            descriptor, 0x07, descriptors, sizeof(descriptors));
+        close(descriptor);
+
+        parse_error = ses_parser_parse(
+            &peer, configuration, sizeof(configuration),
+            status, sizeof(status),
+            has_descriptors ? descriptors : NULL,
+            has_descriptors ? sizeof(descriptors) : 0U,
+            NULL, 0U, NULL, 0U);
+        if (parse_error != SES_PARSER_OK ||
+            peer.component_element_count !=
+                enclosure_health.ses.component_element_count)
+            continue;
+
+        if (ses_parser_merge_sas_connectors(&enclosure_health.ses,
+                                            &peer) > 0U)
+            break;
+    }
+    closedir(directory);
+}
+
+static void read_enclosure_health(const char *enclosure_path)
+{
+    char device_path[PATH_MAX];
+    char resolved[PATH_MAX];
+    int descriptor;
     unsigned char configuration[4096];
     unsigned char status[4096];
     unsigned char element_descriptors[8192];
@@ -943,21 +1037,7 @@ static void read_enclosure_health(const char *enclosure_path)
     enclosure_health.hba_aer_correctable = -1;
     enclosure_health.hba_aer_nonfatal = -1;
     enclosure_health.hba_aer_fatal = -1;
-    if (!append_path(generic_path, sizeof(generic_path), enclosure_path,
-                     "/device/scsi_generic"))
-        return;
-    directory = opendir(generic_path);
-    if (directory) {
-        while ((entry = readdir(directory)) != NULL) {
-            if (entry->d_name[0] == '.')
-                continue;
-            snprintf(device_path, sizeof(device_path), "/dev/%.240s",
-                     entry->d_name);
-            descriptor = open(device_path, O_RDONLY | O_NONBLOCK);
-            break;
-        }
-        closedir(directory);
-    }
+    descriptor = open_enclosure_generic(enclosure_path);
     if (descriptor < 0)
         return;
 
@@ -1012,6 +1092,7 @@ static void read_enclosure_health(const char *enclosure_path)
             const struct ses_parser_aggregates *aggregates =
                 &enclosure_health.ses.aggregates;
 
+            merge_peer_sas_connectors(enclosure_path);
             enclosure_health.psu_total = aggregates->psu_total;
             enclosure_health.psu_ok = aggregates->psu_ok;
             enclosure_health.fan_total = aggregates->fan_total;
@@ -4248,8 +4329,16 @@ static void render_ses_components(uint8_t wanted_type)
         append_ses_component_flags(element, flags, sizeof(flags));
         warning = strcmp(element->status_name, "OK") != 0 || flags[0];
 
+        char connector_name[FIELD_LEN] = "";
+
+        if (element->element_type == SES_COMPONENT_SAS_CONNECTOR)
+            snprintf(connector_name, sizeof(connector_name),
+                     "SAS module %zu port %zu",
+                     element->element_index / 3U + 1U,
+                     element->element_index % 3U + 1U);
         printf("  %-24.24s %s%s%s",
-               location[0] ? location : element->name,
+               location[0] ? location :
+                   (connector_name[0] ? connector_name : element->name),
                warning ? severity_color(SEV_WARN) : "",
                element->status_name,
                warning ? color_reset() : "");

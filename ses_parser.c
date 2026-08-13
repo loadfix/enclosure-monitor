@@ -919,6 +919,50 @@ enum ses_parser_error ses_parser_parse(
     return SES_PARSER_OK;
 }
 
+size_t ses_parser_merge_sas_connectors(
+    struct ses_parser_result *destination,
+    const struct ses_parser_result *source)
+{
+    size_t merged = 0U;
+
+    if (destination == NULL || source == NULL)
+        return 0U;
+
+    for (size_t source_index = 0U;
+         source_index < source->component_element_count; source_index++) {
+        const struct ses_parser_component_element *source_element =
+            &source->component_elements[source_index];
+
+        if (source_element->element_type != SES_COMPONENT_SAS_CONNECTOR ||
+            !source_element->installed)
+            continue;
+
+        for (size_t destination_index = 0U;
+             destination_index < destination->component_element_count;
+             destination_index++) {
+            struct ses_parser_component_element *destination_element =
+                &destination->component_elements[destination_index];
+
+            if (destination_element->element_type !=
+                    SES_COMPONENT_SAS_CONNECTOR ||
+                destination_element->element_index !=
+                    source_element->element_index ||
+                destination_element->installed)
+                continue;
+
+            if (!destination_element->is_fault &&
+                source_element->is_fault)
+                destination->aggregates.fault_count++;
+            *destination_element = *source_element;
+            destination_element->ordinal = destination_index;
+            merged++;
+            break;
+        }
+    }
+
+    return merged;
+}
+
 const char *ses_parser_error_string(enum ses_parser_error error)
 {
     switch (error) {

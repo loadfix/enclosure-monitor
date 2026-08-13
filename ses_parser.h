@@ -199,6 +199,9 @@ enum ses_parser_error ses_parser_parse(
     size_t additional_status_length,
     const uint8_t *threshold_page, size_t threshold_length);
 
+size_t ses_parser_merge_sas_connectors(
+    struct ses_parser_result *destination,
+    const struct ses_parser_result *source);
 const char *ses_parser_error_string(enum ses_parser_error error);
 const char *ses_status_code_name(uint8_t status_code);
 const char *ses_component_type_name(uint8_t element_type);
