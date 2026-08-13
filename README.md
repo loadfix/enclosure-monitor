@@ -120,6 +120,7 @@ Package installation intentionally does not enable or start the daemon.
 | `d` | Toggle the selected drive's details |
 | `a` | Toggle the alert summary, hidden by default |
 | `l` | Toggle the selected bay's locate LED after confirmation |
+| `p` | Toggle the selected bay's slot power after confirmation |
 | `t` | Start a short or long SMART test after confirmation |
 | `h` | Switch between the drive view and hardware-only view |
 | `e` | Toggle matching journal events from the last 24 hours |
@@ -139,6 +140,12 @@ error counters. Both interfaces report firmware, sector geometry, form factor,
 rotation rate, provisioning, workload statistics, temperature limits and
 retained peaks, and self-test history. Firmware revisions are compared across
 matching drive models and mismatches appear as alerts.
+
+Slot power control uses the kernel SES driver's per-slot `power_status`
+interface and verifies the enclosure-reported state after each write. Powering
+off a drive makes it immediately unavailable; an ONLINE ZFS member receives an
+explicit high-risk confirmation because the operation immediately degrades its
+pool. Power-on remains available for an empty or currently powered-off bay.
 
 The hardware panel reports enclosure and HBA firmware, HBA chip and driver
 identity, SAS address, PCI location and IDs, negotiated and maximum PCIe link
@@ -246,7 +253,7 @@ decoding is separated into reusable drive and SES parser modules, while daemon
 locking, systemd notification, watchdog, and uevent handling live in the
 daemon-support module.
 
-SMART, ZFS, journal, SES, and locate-LED access use library or kernel
+SMART, ZFS, journal, SES, locate-LED, and slot-power access use library or kernel
 interfaces directly. Interactive and export modes do not execute command-line
 monitoring tools. Daemon email delivery executes only the configured
 sendmail-compatible transport directly, without invoking a shell; on this

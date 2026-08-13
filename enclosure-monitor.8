@@ -52,6 +52,15 @@ toggles the selected drive's details, and
 toggles matching journal events from the last 24 hours.
 .B a
 toggles the alert summary, which is hidden by default.
+.B l
+toggles the selected bay's locate LED after confirmation.
+.B p
+toggles the selected bay's SES slot power after confirmation and verifies the
+reported state. Powering off an ONLINE ZFS member displays an explicit warning
+that the operation immediately degrades the pool. Power-on remains available
+for an empty or powered-off bay.
+.B t
+starts a SMART self-test after confirmation.
 .B h
 switches between the normal drive view and a hardware-only view. Pressing it
 again restores the drive selection and panel visibility. The hardware view

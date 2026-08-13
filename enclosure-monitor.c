@@ -82,6 +82,7 @@ struct slot {
     long zfs_write;
     long zfs_checksum;
     int locate;
+    int power_status;
     long reallocated;
     long pending;
     long uncorrectable;
@@ -1763,6 +1764,7 @@ static int scan_enclosure(const char *enclosure_path, struct slot *slots,
         slot->zfs_write = -1;
         slot->zfs_checksum = -1;
         slot->locate = -1;
+        slot->power_status = -1;
 
         if (!build_path(slot_path, sizeof(slot_path), enclosure_path,
                         entry->d_name, ""))
@@ -1789,6 +1791,16 @@ static int scan_enclosure(const char *enclosure_path, struct slot *slots,
 
             if (read_text_file(path, locate, sizeof(locate)))
                 slot->locate = atoi(locate);
+        }
+        if (append_path(path, sizeof(path), slot_path, "/power_status")) {
+            char power_status[16];
+
+            if (read_text_file(path, power_status, sizeof(power_status))) {
+                if (!strcmp(power_status, "on"))
+                    slot->power_status = 1;
+                else if (!strcmp(power_status, "off"))
+                    slot->power_status = 0;
+            }
         }
         determine_severity(slot);
         count++;
@@ -2236,6 +2248,9 @@ static void render_drive_details(const struct slot *slots, int count, int bay)
            slot->smart_test[0] ? slot->smart_test : "unavailable");
     printf("  Locate LED               %s\n",
            slot->locate > 0 ? "on" : slot->locate == 0 ? "off" : "unavailable");
+    printf("  Slot power               %s\n",
+           slot->power_status > 0 ? "on" :
+           slot->power_status == 0 ? "off" : "unavailable");
     printf("  ZFS pool / vdev          %s / %s\n",
            slot->zfs_pool[0] ? slot->zfs_pool : "not found",
            slot->zfs_vdev[0] ? slot->zfs_vdev : "not found");
@@ -4058,6 +4073,11 @@ static void export_json(const char *enclosure_path,
         json_string(slot->wwn);
         printf(",\"smart_health\":");
         json_string(slot->smart_health);
+        printf(",\"power_status\":");
+        if (slot->power_status >= 0)
+            json_string(slot->power_status ? "on" : "off");
+        else
+            printf("null");
         printf(",\"temperature\":%ld,\"power_on_hours\":%ld,"
                "\"temperature_trip\":%ld,\"power_cycles\":%ld,"
                "\"logical_block_size\":%ld,\"physical_block_size\":%ld,"
@@ -4602,7 +4622,7 @@ static void render(const char *enclosure_path, const struct slot *slots,
         return;
     }
     printf("[arrows] select  [i] bay  [d] details  [e] events\n"
-           "[a] alerts  [l] locate  [t] test  [h] hardware  [w] replace  "
+           "[a] alerts  [l] locate  [p] power  [t] test  [h] hardware  [w] replace  "
            "[f] filter  [s] sort  [n] enclosure  [r] refresh  [q] quit\n");
     printf("View: %s, sort=%s, selected=%s, details=%s, events=%s, "
            "alerts=%s\n\n",
@@ -4748,6 +4768,87 @@ static bool toggle_locate(const char *enclosure_path, const struct slot *slot)
     snprintf(runtime_warning, sizeof(runtime_warning),
              "Bay %02d locate LED turned %s", slot->ses_slot + 1,
              new_value ? "on" : "off");
+    return true;
+}
+
+static bool toggle_slot_power(const char *enclosure_path,
+                              const struct slot *slot)
+{
+    char slot_name[32];
+    char path[PATH_MAX + 64];
+    char message[384];
+    char reported_status[16];
+    const char *new_status;
+    FILE *file;
+    int saved_errno = 0;
+    bool write_failed;
+
+    if (slot->power_status < 0) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Bay %02d does not report controllable slot power",
+                 slot->ses_slot + 1);
+        return false;
+    }
+    new_status = slot->power_status ? "off" : "on";
+    if (slot->power_status && !strcmp(slot->zfs_state, "ONLINE")) {
+        snprintf(message, sizeof(message),
+                 "DANGER: Power OFF Bay %02d while its ZFS vdev is ONLINE? "
+                 "This immediately degrades pool %s",
+                 slot->ses_slot + 1,
+                 slot->zfs_pool[0] ? slot->zfs_pool : "unknown");
+    } else if (slot->power_status) {
+        snprintf(message, sizeof(message),
+                 "Power OFF Bay %02d? The drive will immediately become "
+                 "unavailable", slot->ses_slot + 1);
+    } else {
+        snprintf(message, sizeof(message), "Power ON Bay %02d?",
+                 slot->ses_slot + 1);
+    }
+    if (!confirm_action(message))
+        return false;
+
+    snprintf(slot_name, sizeof(slot_name), "%d", slot->ses_slot);
+    if (!build_path(path, sizeof(path), enclosure_path, slot_name,
+                    "/power_status")) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Slot power path is too long");
+        return false;
+    }
+    file = fopen(path, "w");
+    if (!file) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Bay %02d power control failed: %s",
+                 slot->ses_slot + 1, strerror(errno));
+        return false;
+    }
+    write_failed = fprintf(file, "%s\n", new_status) < 0;
+    if (write_failed)
+        saved_errno = errno;
+    if (fclose(file) != 0) {
+        write_failed = true;
+        saved_errno = errno;
+    }
+    if (write_failed) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Bay %02d power control failed: %s",
+                 slot->ses_slot + 1, strerror(saved_errno));
+        return false;
+    }
+    if (!read_text_file(path, reported_status, sizeof(reported_status))) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Bay %02d power changed but could not be verified: %s",
+                 slot->ses_slot + 1, strerror(errno));
+        return false;
+    }
+    if (strcmp(reported_status, new_status)) {
+        snprintf(runtime_warning, sizeof(runtime_warning),
+                 "Bay %02d power command did not take effect (reported %s)",
+                 slot->ses_slot + 1, reported_status);
+        return false;
+    }
+    snprintf(runtime_warning, sizeof(runtime_warning),
+             "Bay %02d slot power turned %s", slot->ses_slot + 1,
+             new_status);
     return true;
 }
 
@@ -5446,7 +5547,8 @@ int main(int argc, char **argv)
                            selected_bay);
                 }
                 if (key == 'l' || key == 'L' ||
-                    key == 't' || key == 'T') {
+                    key == 't' || key == 'T' ||
+                    key == 'p' || key == 'P') {
                     const struct slot *selected;
 
                     if (selected_bay <= 0)
@@ -5454,6 +5556,10 @@ int main(int argc, char **argv)
                     if (selected_bay > 0)
                         show_drive_details = true;
                     selected = find_bay(slots, count, selected_bay);
+                    if (selected && (key == 'p' || key == 'P')) {
+                        toggle_slot_power(enclosure_path, selected);
+                        break;
+                    }
                     if (selected && selected->device[0]) {
                         if (key == 'l' || key == 'L')
                             toggle_locate(enclosure_path, selected);
