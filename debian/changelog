@@ -1,3 +1,9 @@
+enclosure-monitor (1.0.4) noble; urgency=medium
+
+  * Show all six SAS connectors across both enclosure controller paths.
+
+ -- Ben <ben@ayrton.com.au>  Thu, 13 Aug 2026 16:23:00 +1000
+
 enclosure-monitor (1.0.3) noble; urgency=medium
 
   * Add the --version command-line option.
