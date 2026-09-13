@@ -103,7 +103,7 @@ Install a locally built package, review the conffile, test mail, and then
 explicitly enable the service:
 
 ```sh
-sudo apt install ./enclosure-monitor_1.0.4_amd64.deb
+sudo apt install ./enclosure-monitor_1.1.0_amd64.deb
 sudo editor /etc/enclosure-monitor.conf
 sudo enclosure-monitor --test-email
 sudo systemctl enable --now enclosure-monitor.service

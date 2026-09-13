@@ -172,6 +172,7 @@ struct alert_state {
     time_t last_sent;
     uint64_t fingerprint;
     char summary[256];
+    char detail[1024];
 };
 
 struct sas_module_info {
@@ -3128,10 +3129,65 @@ static bool state_notification_enabled(const struct alert_state *state)
     return false;
 }
 
+static bool encode_state_field(const char *input, char *output,
+                               size_t output_size)
+{
+    size_t used = 0;
+
+    for (; *input; input++) {
+        const char *replacement = NULL;
+
+        if (*input == '\\')
+            replacement = "\\\\";
+        else if (*input == '\n')
+            replacement = "\\n";
+        else if (*input == '\r')
+            replacement = "\\r";
+        else if (*input == '\t')
+            replacement = "\\t";
+        if (replacement) {
+            if (used + 2 >= output_size)
+                return false;
+            output[used++] = replacement[0];
+            output[used++] = replacement[1];
+        } else {
+            if (used + 1 >= output_size)
+                return false;
+            output[used++] = *input;
+        }
+    }
+    output[used] = '\0';
+    return true;
+}
+
+static void decode_state_field(const char *input, char *output,
+                               size_t output_size)
+{
+    size_t used = 0;
+
+    while (*input && used + 1 < output_size) {
+        if (*input == '\\' && input[1]) {
+            input++;
+            if (*input == 'n')
+                output[used++] = '\n';
+            else if (*input == 'r')
+                output[used++] = '\r';
+            else if (*input == 't')
+                output[used++] = '\t';
+            else
+                output[used++] = *input;
+            input++;
+            continue;
+        }
+        output[used++] = *input++;
+    }
+    output[used] = '\0';
+}
+
 static int load_alert_state(struct alert_state *states, int capacity)
 {
     FILE *file = fopen(notifications.state_file, "r");
-    char line[1024];
+    char line[4096];
     int count = 0;
 
     if (!file)
@@ -3144,6 +3200,7 @@ static int load_alert_state(struct alert_state *states, int capacity)
         char *last_sent;
         char *fingerprint;
         char *summary;
+        char *detail;
         long severity_number;
         long timestamp;
 
@@ -3154,6 +3211,7 @@ static int load_alert_state(struct alert_state *states, int capacity)
         last_sent = strtok_r(NULL, "\t", &save);
         fingerprint = strtok_r(NULL, "\t", &save);
         summary = strtok_r(NULL, "\t", &save);
+        detail = strtok_r(NULL, "\t", &save);
         if (!summary) {
             summary = fingerprint;
             fingerprint = NULL;
@@ -3173,6 +3231,9 @@ static int load_alert_state(struct alert_state *states, int capacity)
             fingerprint ? strtoull(fingerprint, NULL, 16) : 0;
         snprintf(states[count].summary, sizeof(states[count].summary), "%s",
                  summary);
+        if (detail)
+            decode_state_field(detail, states[count].detail,
+                               sizeof(states[count].detail));
         count++;
     }
     fclose(file);
@@ -3207,15 +3268,23 @@ static bool save_alert_state(const struct alert *alerts, int alert_count,
     for (int i = 0; i < alert_count; i++) {
         int old = find_alert_state(previous, previous_count, alerts[i].id);
         time_t last_sent = now;
+        char detail[sizeof(alerts[i].detail) * 2];
 
         if (!alerts[i].enabled)
             continue;
         if (!notified[i] && old >= 0)
             last_sent = previous[old].last_sent;
-        fprintf(file, "%s\t%s\t%d\t%ld\t%016" PRIx64 "\t%s\n", alerts[i].id,
+        if (!encode_state_field(alerts[i].detail, detail, sizeof(detail))) {
+            fclose(file);
+            unlink(temporary);
+            errno = EOVERFLOW;
+            return false;
+        }
+        fprintf(file, "%s\t%s\t%d\t%ld\t%016" PRIx64 "\t%s\t%s\n",
+                alerts[i].id,
                 alerts[i].source,
                 alerts[i].severity, (long)last_sent, alerts[i].fingerprint,
-                alerts[i].summary);
+                alerts[i].summary, detail);
     }
     for (int i = 0; i < previous_count; i++) {
         bool source_failed = false;
@@ -3228,12 +3297,21 @@ static bool save_alert_state(const struct alert *alerts, int alert_count,
                 break;
             }
         }
-        if (source_failed)
-            fprintf(file, "%s\t%s\t%d\t%ld\t%016" PRIx64 "\t%s\n",
-                    previous[i].id,
-                    previous[i].source, previous[i].severity,
+        if (source_failed) {
+            char detail[sizeof(previous[i].detail) * 2];
+
+            if (!encode_state_field(previous[i].detail, detail,
+                                    sizeof(detail))) {
+                fclose(file);
+                unlink(temporary);
+                errno = EOVERFLOW;
+                return false;
+            }
+            fprintf(file, "%s\t%s\t%d\t%ld\t%016" PRIx64 "\t%s\t%s\n",
+                    previous[i].id, previous[i].source, previous[i].severity,
                     (long)previous[i].last_sent, previous[i].fingerprint,
-                    previous[i].summary);
+                    previous[i].summary, detail);
+        }
     }
     if (fclose(file) != 0 ||
         rename(temporary, notifications.state_file) != 0) {
@@ -3318,6 +3396,35 @@ static bool process_daemon_alerts(const struct alert *alerts, int alert_count,
                     notifications.reminder_interval);
 
             kind = em_alert_transition_name(transition);
+            if (transition == EM_ALERT_SEVERITY_CHANGED ||
+                transition == EM_ALERT_CONDITION_CHANGED) {
+                char block[3072];
+                const char *previous_detail =
+                    previous[old].detail[0] ? previous[old].detail :
+                    "Details were not retained by the previous version.";
+                int length;
+
+                notify_current[i] = true;
+                event_count++;
+                length = snprintf(
+                    block, sizeof(block),
+                    "[%s] %s\n"
+                    "\nPrevious status:\n"
+                    "Severity: %s\n"
+                    "%s\n"
+                    "\nCurrent status:\n"
+                    "Severity: %s\n"
+                    "%s\n\n",
+                    kind, alerts[i].summary,
+                    severity_name(previous[old].severity), previous_detail,
+                    severity_name(alerts[i].severity), alerts[i].detail);
+                if (length < 0 || (size_t)length >= sizeof(block) ||
+                    used + (size_t)length + 128 >= sizeof(body))
+                    omitted++;
+                else
+                    append_text(body, sizeof(body), &used, "%s", block);
+                continue;
+            }
         }
         if (!kind)
             continue;

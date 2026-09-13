@@ -1,3 +1,10 @@
+enclosure-monitor (1.1.0) noble; urgency=medium
+
+  * Show previous and current details in changed daemon notifications.
+  * Add SES slot power controls.
+
+ -- Ben <ben@ayrton.com.au>  Sun, 13 Sep 2026 21:45:23 +1000
+
 enclosure-monitor (1.0.4) noble; urgency=medium
 
   * Show all six SAS connectors across both enclosure controller paths.
