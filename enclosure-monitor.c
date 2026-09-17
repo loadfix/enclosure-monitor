@@ -2903,6 +2903,47 @@ static uint64_t fingerprint_text(const char *value)
     return hash;
 }
 
+static uint64_t enclosure_fault_fingerprint(void)
+{
+    char condition[4096];
+    size_t used = 0;
+
+    append_text(condition, sizeof(condition), &used, "faults=%d",
+                enclosure_health.fault_count);
+    for (size_t i = 0;
+         i < enclosure_health.ses.temperature_element_count; i++) {
+        const struct ses_parser_temperature_element *sensor =
+            &enclosure_health.ses.temperature_elements[i];
+
+        if (!sensor->installed || (!sensor->is_fault &&
+                                   !sensor->ot_warning &&
+                                   !sensor->ot_failure &&
+                                   !sensor->ut_warning &&
+                                   !sensor->ut_failure))
+            continue;
+        append_text(condition, sizeof(condition), &used,
+                    "|temperature:%s:%s:%d:%d:%d:%d:%d",
+                    sensor->name, sensor->status_name, sensor->is_fault,
+                    sensor->ot_warning, sensor->ot_failure,
+                    sensor->ut_warning, sensor->ut_failure);
+    }
+    for (size_t i = 0;
+         i < enclosure_health.ses.component_element_count; i++) {
+        const struct ses_parser_component_element *element =
+            &enclosure_health.ses.component_elements[i];
+        char flags[256] = "";
+
+        if (!element->installed ||
+            (!element->is_fault && !ses_component_has_flags(element)))
+            continue;
+        append_ses_component_flags(element, flags, sizeof(flags));
+        append_text(condition, sizeof(condition), &used,
+                    "|component:%s:%s:%s", element->name,
+                    element->status_name, flags);
+    }
+    return fingerprint_text(condition);
+}
+
 static bool add_alert(struct alert *alerts, int capacity, int *count,
                       const char *id, const char *source,
                       enum severity severity,
@@ -3051,7 +3092,7 @@ static void collect_daemon_alerts(const char *enclosure_path,
         append_faulty_ses_components(detail, sizeof(detail));
         add_alert(alerts, capacity, alert_count, id, enclosure_path, SEV_CRIT,
                   notifications.notify_enclosure_fault,
-                  fingerprint_text(detail), summary, detail);
+                  enclosure_fault_fingerprint(), summary, detail);
     }
     if ((notifications.expected_hba_pcie_width > 0 &&
          enclosure_health.hba_pcie_current_width > 0 &&
