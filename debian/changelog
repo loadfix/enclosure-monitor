@@ -1,3 +1,10 @@
+enclosure-monitor (1.1.1) noble; urgency=medium
+
+  * Ignore routine enclosure metrics when detecting condition changes.
+  * Add a Makefile target for building the Debian package.
+
+ -- Ben <ben@ayrton.com.au>  Sun, 20 Sep 2026 17:42:48 +1000
+
 enclosure-monitor (1.1.0) noble; urgency=medium
 
   * Show previous and current details in changed daemon notifications.
