@@ -12,7 +12,7 @@ SOURCES := enclosure-monitor.c drive_parser.c daemon_support.c alert_logic.c \
 TEST_BINS := tests/test_drive_parser tests/test_daemon_support \
 	tests/test_alert_logic tests/test_ses_parser
 
-.PHONY: all clean test
+.PHONY: all clean deb test
 
 all: enclosure-monitor
 
@@ -40,6 +40,9 @@ tests/test_ses_parser: tests/test_ses_parser.c ses_parser.c ses_parser.h \
 
 test: $(TEST_BINS)
 	@for test_binary in $(TEST_BINS); do ./$$test_binary; done
+
+deb:
+	dpkg-buildpackage --no-sign -b
 
 clean:
 	rm -f enclosure-monitor $(TEST_BINS)
